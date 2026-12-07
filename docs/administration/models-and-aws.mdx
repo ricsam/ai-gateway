@@ -28,8 +28,8 @@ Open **Admin → Models** and configure:
 | --- | --- |
 | Bedrock model ID | Exact model, inference profile, or provisioned-throughput identifier sent to AWS |
 | Display name | Human-readable label in the dashboard, and the model's `name` in [`/v1/models`](/docs/chat-completions#listing-models) |
-| Input/output price | USD per million tokens used for credit settlement |
-| Cache prices | Optional read, 5-minute write, and 1-hour write prices per million tokens |
+| Input/output price | USD per million tokens used for credit settlement, and `pricing.input_per_million` / `pricing.output_per_million` in [`/v1/models`](/docs/chat-completions#listing-models) |
+| Cache prices | Optional read, 5-minute write, and 1-hour write prices per million tokens, and `pricing.cache_read_per_million`, `pricing.cache_write_per_million`, and `pricing.cache_write_1h_per_million` in [`/v1/models`](/docs/chat-completions#listing-models) (`null` when empty) |
 | Context window | Informational input capacity shown to users, and the model's `context_window` in [`/v1/models`](/docs/chat-completions#listing-models) (`null` when empty) |
 | Max output tokens | Hard upper bound enforced by the proxy (except Amazon Nova 2 at `high` reasoning effort, which rejects an output cap), and the model's `max_output_tokens` in [`/v1/models`](/docs/chat-completions#listing-models) |
 | Region override | Uses a region different from the AWS default |

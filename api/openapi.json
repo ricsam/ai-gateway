@@ -57,7 +57,7 @@
       "get": {
         "tags": ["OpenAI compatibility"],
         "summary": "List enabled models",
-        "description": "Lists every enabled model, model alias and mapped app tier ID, each with its display name, its model's context window and output limit, and the reasoning efforts it takes. Requires `models.read`.",
+        "description": "Lists every enabled model, model alias and mapped app tier ID, each with its display name, its model's context window, output limit and pricing, and the reasoning efforts it takes. Requires `models.read`.",
         "operationId": "listModels",
         "responses": {
           "200": {
@@ -402,7 +402,7 @@
             "type": "array",
             "items": {
               "type": "object",
-              "required": ["id", "object", "created", "owned_by", "name", "context_window", "max_output_tokens", "efforts", "default_effort"],
+              "required": ["id", "object", "created", "owned_by", "name", "context_window", "max_output_tokens", "pricing", "efforts", "default_effort"],
               "properties": {
                 "id": { "type": "string" },
                 "object": { "const": "model" },
@@ -421,6 +421,38 @@
                   "type": "integer",
                   "minimum": 1,
                   "description": "The model's output limit in tokens: the most a request may ask for (max_tokens, max_completion_tokens or max_output_tokens), and the limit a request without one gets. An alias and its app tiers list their upstream model's."
+                },
+                "pricing": {
+                  "type": "object",
+                  "description": "The model's configured prices in USD per million tokens. An alias and its app tiers list their upstream model's.",
+                  "required": ["input_per_million", "output_per_million", "cache_read_per_million", "cache_write_per_million", "cache_write_1h_per_million"],
+                  "properties": {
+                    "input_per_million": {
+                      "type": "number",
+                      "minimum": 0,
+                      "description": "Input token price in USD per million tokens."
+                    },
+                    "output_per_million": {
+                      "type": "number",
+                      "minimum": 0,
+                      "description": "Output token price in USD per million tokens."
+                    },
+                    "cache_read_per_million": {
+                      "type": ["number", "null"],
+                      "minimum": 0,
+                      "description": "Prompt-cache read price in USD per million tokens. Null when unset."
+                    },
+                    "cache_write_per_million": {
+                      "type": ["number", "null"],
+                      "minimum": 0,
+                      "description": "5-minute cache write price in USD per million tokens. Null when unset."
+                    },
+                    "cache_write_1h_per_million": {
+                      "type": ["number", "null"],
+                      "minimum": 0,
+                      "description": "1-hour cache write price in USD per million tokens. Null when unset."
+                    }
+                  }
                 },
                 "efforts": {
                   "type": "array",
