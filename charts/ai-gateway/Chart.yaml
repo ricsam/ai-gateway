@@ -2,8 +2,8 @@ apiVersion: v2
 name: ai-gateway
 description: Runtime-brandable OpenAI-compatible AI gateway for AWS Bedrock
 type: application
-version: 0.1.20
-appVersion: "sha-5eac63c12341e0a0e9270dfd229e475ed5bd9e5c"
+version: 0.1.21
+appVersion: "sha-112f47725e98202f970e768ad321944c1fd678ab"
 home: https://github.com/ricsam/ai-gateway
 sources:
   - https://github.com/ricsam/ai-gateway

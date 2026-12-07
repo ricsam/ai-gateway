@@ -15,7 +15,7 @@ helm search repo ai-gateway/ai-gateway
 The chart pins the public multi-platform image containing this release's application changes:
 
 ```text
-ghcr.io/ricsam/ai-gateway:sha-5eac63c12341e0a0e9270dfd229e475ed5bd9e5c
+ghcr.io/ricsam/ai-gateway:sha-112f47725e98202f970e768ad321944c1fd678ab
 ```
 
 Every image publish creates an immutable `sha-<full-commit-sha>` tag. Git tags pushed directly to GitHub are published with the same name. Override `image.tag` only to select another build; chart `appVersion` identifies its default application build.
@@ -43,6 +43,13 @@ kubectl -n ai-gateway exec -it deploy/ai-gateway-ai-gateway -- aigctl setup init
 ```
 
 Inside the container aigctl uses the pod's own database access, so anyone allowed to exec into the gateway's pods can administer it. See [Management CLI](https://github.com/ricsam/ai-gateway/blob/main/docs/administration/cli.mdx).
+
+## Upgrading to 0.1.21
+
+This release adds no database migration; upgrading from 0.1.19 or 0.1.20 needs no special steps. From 0.1.10 through 0.1.18, the pre-upgrade migration Job still applies the 0.1.19 migration (and from 0.1.10 or 0.1.11 the 0.1.12 migration, from 0.1.13 or earlier the 0.1.14 migration), and from 0.1.18 or earlier, register the new OpenID Connect callback before upgrading, as described under 0.1.19. Upgrading from 0.1.9 or earlier still applies the 0.1.10 migration, so follow the 0.1.10 procedure below.
+
+- `GET /v1/models` now also lists each model's `pricing` object in USD per million tokens (`input_per_million`, `output_per_million`, `cache_read_per_million`, `cache_write_per_million` for 5-minute writes, and `cache_write_1h_per_million` for 1-hour writes; optional cache rates are `null` when unset). An alias and its app tiers list their upstream model's. The existing fields are unchanged. See [Listing models](https://github.com/ricsam/ai-gateway/blob/main/docs/chat-completions.mdx#listing-models).
+- Nothing needs changing on upgrade. Clients that read `pricing` estimate costs from the gateway's configured rates, so check the values in **Admin → Models** or with `aigctl models list -o wide`, and update them with `aigctl models update <model> --input-price <usd> --output-price <usd> --cache-read-price <usd> --cache-write-5m-price <usd> --cache-write-1h-price <usd>`.
 
 ## Upgrading to 0.1.20
 
