@@ -45,8 +45,8 @@ export interface ReasoningProfile {
   /** Adaptive models that allow fully disabling thinking even though it is off by default. */
   thinkingOptional?: boolean;
   /**
-   * The model always thinks and the gateway has no way to turn thinking off (Gemini thinking levels):
-   * `none` is not listed as an effort, and a request for it runs at the lowest level.
+   * The model always thinks and the gateway has no way to turn thinking off (Gemini thinking levels): `none` is not
+   * listed as an effort. A request for it sends no level, so the model runs at its own default.
    */
   thinkingAlwaysOn?: boolean;
   /** Anthropic adaptive only: request summarized thinking text (models whose default display is omitted). */
@@ -194,13 +194,4 @@ export function supportedReasoningEfforts(model: { modelId: string; thinking: bo
   if (!model.thinking) return [];
   const profile = resolveReasoningProfile(model.modelId, model.reasoningMode);
   return profile.thinkingAlwaysOn ? [...profile.efforts] : ["none", ...profile.efforts];
-}
-
-/**
- * The upstream level a requested effort runs at, or undefined to send none (thinking off, or the model default).
- * `none` turns thinking off where the profile can; on a model that always thinks it runs at the lowest level.
- */
-export function requestedEffortLevel(requested: ReasoningEffort, profile: ReasoningProfile): EffortLevel | undefined {
-  if (requested !== "none") return resolveEffortLevel(requested, profile.efforts);
-  return profile.thinkingAlwaysOn ? profile.efforts[0] : undefined;
 }

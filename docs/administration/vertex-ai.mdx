@@ -110,7 +110,7 @@ aigctl models create --provider vertex --model-id gemini-4-neon --name "Gemini 4
   --context-window 1048576 --max-output-tokens 65536 --thinking on
 ```
 
-**Automatic** recognizes Gemini model IDs (`gemini-…`, optionally with `google/`) and uses the **Gemini thinking level** control: `reasoning_effort` is sent to Vertex AI as its thinking level, `low`, `medium` or `high`, and also `xhigh` for Gemini 4 Neon. Other levels are lowered or raised to the nearest supported one. Gemini models always think, so `/v1/models` does not list `none` for them, and a request with `reasoning_effort: "none"` (or a default effort of `none`) runs at the lowest level, `low`. **Managed cache** is not offered: Vertex AI caches repeated prompt prefixes implicitly.
+**Automatic** recognizes Gemini model IDs (`gemini-…`, optionally with `google/`) and uses the **Gemini thinking level** control: `reasoning_effort` is sent to Vertex AI as its thinking level, `low`, `medium` or `high`, and also `xhigh` for Gemini 4 Neon. Other levels are lowered or raised to the nearest supported one. Gemini models always think, so `/v1/models` does not list `none` for them. A request with `reasoning_effort: "none"` (or a default effort of `none`) sends no thinking level, so the model runs at its own default level, as Claude models that can't turn thinking off do. **Managed cache** is not offered: Vertex AI caches repeated prompt prefixes implicitly.
 
 ## Gemini thought signatures
 

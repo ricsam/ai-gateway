@@ -7,7 +7,7 @@
  * put back (see transform/vertex.ts).
  */
 import { validateAliasSettings } from "../../shared/alias-options";
-import { isReasoningEffort, requestedEffortLevel, resolveEffortLevel, resolveReasoningProfile } from "../../shared/reasoning";
+import { isReasoningEffort, resolveEffortLevel, resolveReasoningProfile } from "../../shared/reasoning";
 import { calculateCostBreakdown, deductCredits } from "../credit-service";
 import type { RoutingAlias } from "../model-routing";
 import type { ProxyPrincipal } from "../proxy-auth";
@@ -48,10 +48,11 @@ class VertexRequestError extends Error {
 
 /**
  * The thinking level to send: a pinned alias's effort, or the request's (or
- * the model's default) when the model has reasoning controls enabled. `none`
- * leaves the model's default, as for Claude models that cannot turn thinking off.
+ * the model's default) when the model has reasoning controls enabled. Gemini
+ * always thinks, so `none` sends no level and leaves the model's default, as
+ * for Claude models that cannot turn thinking off.
  */
-function thinkingLevel(body: OpenAIChatCompletionRequest, model: Model, alias?: RoutingAlias): string | undefined {
+export function thinkingLevel(body: OpenAIChatCompletionRequest, model: Model, alias?: RoutingAlias): string | undefined {
   const profile = resolveReasoningProfile(model.modelId, model.reasoningMode);
   const pinned = alias && alias.reasoningSource !== "client" ? alias : undefined;
   if (pinned) {
@@ -60,8 +61,8 @@ function thinkingLevel(body: OpenAIChatCompletionRequest, model: Model, alias?: 
     return pinned.thinking && pinned.effort ? resolveEffortLevel(pinned.effort, profile.efforts) : undefined;
   }
   const requested = body.reasoning_effort ?? (isReasoningEffort(model.defaultReasoningEffort) ? model.defaultReasoningEffort : undefined);
-  if (!model.thinking || !requested) return undefined;
-  return requestedEffortLevel(requested, profile);
+  if (!model.thinking || !requested || requested === "none") return undefined;
+  return resolveEffortLevel(requested, profile.efforts);
 }
 
 /** The OpenAI error for a failed Vertex call; Vertex's own messages are kept, addresses are not. */
