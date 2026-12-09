@@ -14,8 +14,8 @@ export type ReasoningEffort = (typeof REASONING_EFFORT_VALUES)[number];
 export const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
 export type EffortLevel = (typeof EFFORT_LEVELS)[number];
 
-/** How a model's reasoning controls are expressed in Bedrock Converse requests. */
-export const REASONING_MODES = ["auto", "anthropic_adaptive", "anthropic_budget", "nova", "openai"] as const;
+/** How a model's reasoning controls are expressed in upstream requests (Bedrock Converse, or Vertex AI for gemini). */
+export const REASONING_MODES = ["auto", "anthropic_adaptive", "anthropic_budget", "nova", "openai", "gemini"] as const;
 export type ReasoningMode = (typeof REASONING_MODES)[number];
 export type ReasoningStyle = Exclude<ReasoningMode, "auto">;
 
@@ -25,6 +25,7 @@ export const REASONING_MODE_LABELS: Record<ReasoningMode, string> = {
   anthropic_budget: "Claude extended thinking budget",
   nova: "Amazon Nova reasoning effort",
   openai: "OpenAI reasoning effort",
+  gemini: "Gemini thinking level (Vertex AI)",
 };
 
 export interface ReasoningProfile {
@@ -135,7 +136,17 @@ export function detectReasoningProfile(modelId: string): ReasoningProfile | null
   if (claude) return claudeProfile(claude);
   if (/(?:^|[./:])amazon\.nova-2-/.test(id)) return { style: "nova", efforts: BASIC_LEVELS, label: "Amazon Nova 2", detected: true };
   if (/(?:^|[./:])openai\.gpt-oss-/.test(id)) return { style: "openai", efforts: BASIC_LEVELS, label: "OpenAI gpt-oss", detected: true };
+  const gemini = id.match(/^(?:google\/)?(gemini-[a-z0-9.-]+)/);
+  if (gemini) return geminiProfile(gemini[1]!);
   return null;
+}
+
+const GEMINI_XHIGH: readonly EffortLevel[] = ["low", "medium", "high", "xhigh"];
+
+/** Gemini on Vertex AI: thinking levels. Gemini 4 Neon adds xhigh; others take low, medium and high. */
+function geminiProfile(id: string): ReasoningProfile {
+  const label = id.replace(/^gemini-/, "Gemini ").replace(/-/g, " ").replace(/\b([a-z])/g, (c) => c.toUpperCase());
+  return { style: "gemini", efforts: /^gemini-4-neon(?:$|-)/.test(id) ? GEMINI_XHIGH : BASIC_LEVELS, label, detected: true };
 }
 
 function genericProfile(style: ReasoningStyle): ReasoningProfile {
@@ -144,6 +155,7 @@ function genericProfile(style: ReasoningStyle): ReasoningProfile {
     case "anthropic_budget": return { style, efforts: BASIC_LEVELS, label: "Claude extended thinking budget", detected: false };
     case "nova": return { style, efforts: BASIC_LEVELS, label: "Amazon Nova reasoning", detected: false };
     case "openai": return { style, efforts: BASIC_LEVELS, label: "OpenAI reasoning", detected: false };
+    case "gemini": return { style, efforts: BASIC_LEVELS, label: "Gemini thinking level", detected: false };
   }
 }
 

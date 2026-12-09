@@ -91,5 +91,7 @@ export function applyReasoning(
     }
     case "openai":
       return { request: withFields(request, { reasoning_effort: level }), effort: level };
+    case "gemini":
+      throw new ReasoningConfigError("Gemini thinking levels apply to Vertex AI models only", "unsupported_reasoning_mode");
   }
 }

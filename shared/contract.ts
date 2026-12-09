@@ -199,7 +199,7 @@ export const contract = defineContract({
   },
   adminTestModel: {
     type: "standard", method: "POST", path: "/admin/models/test",
-    body: z.object({ modelId: z.string(), prompt: z.string(), inputPricePerMTok: z.number(), outputPricePerMTok: z.number(), region: z.string().optional() }),
+    body: z.object({ modelId: z.string(), prompt: z.string(), inputPricePerMTok: z.number(), outputPricePerMTok: z.number(), region: z.string().optional(), provider: z.enum(["bedrock", "vertex"]).optional() }),
     responses: { [Status.OK]: z.object({ success: z.boolean(), response: z.string(), inputTokens: z.number(), outputTokens: z.number(), cost: z.number() }) },
     errorResponses: { [Status.BadRequest]: z.object({ error: z.string() }) },
   },

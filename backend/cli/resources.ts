@@ -40,7 +40,7 @@ export interface AuthProvider {
   lastTestSucceeded: boolean | null; lastTestMessage: string | null; createdAt: string; updatedAt: string;
 }
 
-/** A configured Bedrock model. `available`: API clients can use it (/v1/models lists it). */
+/** A configured model (provider bedrock or vertex). `available`: API clients can use it (/v1/models lists it). */
 export interface Model {
   id: string; modelId: string; name: string; description: string | null; provider: string;
   inputPricePerMTok: number; outputPricePerMTok: number; cacheReadPricePerMTok: number | null;
@@ -86,7 +86,7 @@ function findCatalogEntry<T extends { id: string; name: string }>(entries: reado
   throw new CliError(`No ${what} '${ref}'`);
 }
 
-/** Finds a model by ID, Bedrock model ID or name. */
+/** Finds a model by ID, provider model ID or name. */
 export async function resolveModel(client: ManagementClient, reference: string, models?: readonly Model[]): Promise<Model> {
   return findCatalogEntry(models ?? await listModels(client), reference, "model", (model) => [model.id, model.modelId], (model) => model.modelId);
 }

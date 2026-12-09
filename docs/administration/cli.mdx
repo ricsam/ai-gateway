@@ -3,7 +3,7 @@ title: "Management CLI"
 description: "Manage the gateway with aigctl from inside its container, or remotely with a management key."
 ---
 
-`aigctl` is the gateway's command-line tool for administrators. It is installed in the container image, so with access to the cluster you can manage users, groups, keys, credits, models, aliases and apps, settings, AWS credentials, login providers, usage and audit history through `kubectl exec`, without signing in to the web interface or creating a management key first.
+`aigctl` is the gateway's command-line tool for administrators. It is installed in the container image, so with access to the cluster you can manage users, groups, keys, credits, models, aliases and apps, settings, AWS and Google Vertex AI credentials, login providers, usage and audit history through `kubectl exec`, without signing in to the web interface or creating a management key first.
 
 ```bash
 kubectl -n ai-gateway exec -it deploy/ai-gateway-ai-gateway -- aigctl users list
@@ -53,9 +53,9 @@ Created keys and generated passwords are the only output on standard output (the
 KEY=$(kubectl -n ai-gateway exec deploy/ai-gateway-ai-gateway -- aigctl api-keys create alice --name ci --expires 90d)
 ```
 
-`--password-stdin` and `aws set-credentials --stdin` read a pipe and accept a single line per value; on a terminal, leave them out and aigctl asks without echoing.
+`--password-stdin`, `aws set-credentials --stdin` and `vertex set --stdin` read a pipe and accept a single line per value; on a terminal, leave them out and aigctl asks without echoing.
 
-Destructive commands (deleting users, groups or login providers, revoking keys, clearing AWS credentials, the monthly reset and disabling whole groups) ask for confirmation on a terminal. Without one, pass `--yes`.
+Destructive commands (deleting users, groups or login providers, revoking keys, clearing AWS credentials or the Vertex AI key, the monthly reset and disabling whole groups) ask for confirmation on a terminal. Without one, pass `--yes`.
 
 ## First boot without an open setup page
 
@@ -122,11 +122,17 @@ aigctl aliases create claude-opus --upstream "Claude Opus 4.6" --reasoning clien
 aigctl apps create chat-app --map max=claude-opus-max-thinking --map high=claude-opus
 aigctl apps set-tier chat-app medium claude-opus   # map, add or (with -) unmap a tier
 aigctl models disable "Claude Opus 4.6"           # also hides its aliases and their app tiers
+aigctl models create --provider vertex --model-id gemini-4-neon --name "Gemini 4 Neon" --region eu \
+  --input-price 3.3 --output-price 16.5 --cache-read-price 0.165 --context-window 1048576 --max-output-tokens 65536 --thinking on
+aigctl vertex test "Gemini 4 Neon"
 ```
 
 ```bash Configuration
 aigctl aws set-credentials --access-key-id AKIA... --region us-east-1   # asks for the secret key
 aigctl aws test
+aigctl vertex set --project my-project --location eu --api-key            # asks for the API key
+aigctl vertex get
+aigctl vertex test
 aigctl settings set --remote-image-urls off
 aigctl branding set --product-name "Acme AI" --primary-color "#0f766e"
 aigctl branding upload logo - < logo.png        # with kubectl exec -i
@@ -172,15 +178,33 @@ aigctl api PATCH /users/<id> -d '{"defaultMonthlyCredits": 100}'
 
 The `models`, `aliases` and `apps` commands edit the model catalog that API clients see at `/v1/models`, as **Admin → Models**, **Model aliases** and **Apps** do. Changes apply to the next request; no restart is needed.
 
-- A **model** is a Bedrock model ID (or inference profile ID or ARN) with its prices, limits, region and reasoning controls. Its ID is also a public model ID. Commands take a model's ID, Bedrock model ID or name.
+- A **model** is a Bedrock model ID (or inference profile ID or ARN), or with `--provider vertex` a Vertex AI model ID such as `gemini-4-neon`, with its prices, limits, region or location and reasoning controls. Its ID is also a public model ID. Commands take a model's ID, provider model ID or name.
 - An **alias** is another public model ID for a model, such as `claude-opus-max-thinking`, with its own name and reasoning settings: pinned (the default), where the alias sets thinking and effort, or `--reasoning client`, where requests choose `reasoning_effort`. Prices and limits come from the model.
 - An **app** gives an application stable model IDs `<app>-<tier>`, such as `chat-app-max`, and maps each tier to an alias. Remapping a tier changes what its ID serves without changing the ID.
 
 `/v1/models` lists each ID under its name (`--name`; an alias created without one is named after its ID), with the efforts it takes and its model's context window, output limit, and pricing (`models update --context-window`, `--max-output-tokens`, `--input-price`, `--output-price`, `--cache-read-price`, `--cache-write-5m-price`, `--cache-write-1h-price`; an alias and its app tiers list their model's); see [Listing models](/docs/chat-completions#listing-models).
 
-`list` and `get` show whether each entry is **available**: it and everything it depends on are enabled, and `/v1/models` lists it. A model that an alias uses can't be deleted, and an alias that an app tier uses can't either; changes that would make an alias's pinned settings invalid for its model are refused. In `models create` and `models update`, prices are USD per million tokens, and `''` or `none` clears an optional price or the context window, `''` or `default` the region and the default effort.
+`list` and `get` show whether each entry is **available**: it and everything it depends on are enabled, and `/v1/models` lists it. A model that an alias uses can't be deleted, and an alias that an app tier uses can't either; changes that would make an alias's pinned settings invalid for its model are refused. In `models create` and `models update`, prices are USD per million tokens, and `''` or `none` clears an optional price or the context window, `''` or `default` the region and the default effort. `--region` takes an AWS region for Bedrock models and a Vertex AI location (`global`, `eu`, `us` or a region such as `europe-west4`) for Vertex AI models.
 
 The management key scopes are `models.read` and `models.write`, for all three.
+
+## Google Vertex AI
+
+`aigctl vertex` configures [Google Vertex AI](/docs/administration/vertex-ai), as the **Google Vertex AI** card in **Admin → Branding & providers** does:
+
+| Command | Does |
+| --- | --- |
+| `vertex get` | Shows the project ID, default location, whether an API key is configured, and the last connection test |
+| `vertex set` | Changes `--project`, `--location` and, with `--api-key` (asks without echoing) or `--stdin` (first line of standard input), the API key; options left out keep their values |
+| `vertex clear-key` | Removes the stored API key; Vertex AI models return `provider_not_configured` until a new one is set |
+| `vertex test [model]` | Sends a short request with a configured Vertex AI model (its location, or `--location`), or any Vertex AI model ID; without a model, the first enabled Vertex AI model |
+
+```bash
+printf '%s\n' "$VERTEX_API_KEY" | kubectl -n ai-gateway exec -i deploy/ai-gateway-ai-gateway -- \
+  aigctl vertex set --project my-project --location eu --stdin
+```
+
+The management key scopes are `vertex.read` and `vertex.write`. `aigctl aws test` tests Bedrock models only.
 
 ## Output formats
 

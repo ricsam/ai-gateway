@@ -10,6 +10,7 @@ import {
 import { modelCreateSchema, modelUpdateSchema, type ModelUpdateInput } from "../shared/model-contract";
 import { isReasoningEffort, isReasoningMode } from "../shared/reasoning";
 import { resolveModelCatalog } from "./model-routing";
+import { isVertexLocation } from "./vertex";
 
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 type ModelRow = typeof modelsTable.$inferSelect;
@@ -70,6 +71,7 @@ export async function assertModelPublicId(tx: Tx, modelId: string, exceptId?: st
   if (occupied) throw new CatalogError(409, `Public model ID '${modelId}' is already in use`);
 }
 export async function validateModelWrite(tx: Tx, model: ModelRow) {
+  assertProviderSettings(model);
   const catalog = await readCatalog(tx);
   catalog.models = [...catalog.models.filter((row) => row.id !== model.id), model];
   assertPublicNamespace(catalog);
@@ -143,11 +145,18 @@ function modelValues(input: ModelUpdateInput) {
   if ("description" in input) values.description = input.description?.trim() || null;
   return values;
 }
+/** A Vertex AI model's location override must name a Vertex location. */
+function assertProviderSettings(model: { provider?: string; region?: string | null }) {
+  if (model.provider === "vertex" && model.region && !isVertexLocation(model.region)) {
+    throw new CatalogError(400, `'${model.region}' is not a Vertex AI location; use global, a multi-region such as eu or us, or a region such as europe-west4`);
+  }
+}
 export async function createModel(input: unknown, actor: CatalogActor, requestId: string): Promise<ModelRow> {
   const data = modelValues(parseCatalogInput(modelCreateSchema.strict(), input)) as z.output<typeof modelCreateSchema>;
   return db.transaction(async (tx) => {
     await lockModelCatalog(tx);
     await assertModelPublicId(tx, data.modelId);
+    assertProviderSettings(data);
     const [created] = await tx.insert(modelsTable).values(data).returning();
     await audit(tx, actor, requestId, "model", "created", created!.id, { modelId: created!.modelId });
     return created!;

@@ -181,11 +181,27 @@ export const awsConfigurationTable = pgTable("aws_configuration", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().$defaultFn(() => new Date()),
 }, (table) => [check("aws_configuration_singleton_check", sql`${table.id} = 'main'`)]);
 
+/** Google Vertex AI: the project, default location and encrypted API key that Vertex models use. */
+export const vertexConfigurationTable = pgTable("vertex_configuration", {
+  id: text("id").primaryKey().default("main"),
+  revision: integer("revision").notNull().default(1),
+  projectId: text("project_id"),
+  /** global, a multi-region (eu, us) or a region such as europe-west4. */
+  defaultLocation: text("default_location"),
+  /** An API key bound to a service account, restricted to aiplatform.googleapis.com. */
+  apiKeyEnvelope: text("api_key_envelope"),
+  lastTestedAt: timestamp("last_tested_at", { withTimezone: true }),
+  lastTestSucceeded: boolean("last_test_succeeded"),
+  lastTestMessage: text("last_test_message"),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().$defaultFn(() => new Date()),
+}, (table) => [check("vertex_configuration_singleton_check", sql`${table.id} = 'main'`)]);
+
 export const modelsTable = pgTable("models", {
   id: text("id").primaryKey().$defaultFn(() => crypto.randomUUID()),
   modelId: text("model_id").notNull().unique(),
   name: text("name").notNull(),
   description: text("description"),
+  /** bedrock or vertex (shared/model-contract.ts MODEL_PROVIDERS); other values are not served. */
   provider: text("provider").notNull().default("bedrock"),
   inputPricePerMTok: numeric("input_price_per_m_tok", { precision: 20, scale: 8, mode: "number" }).notNull().default(0),
   outputPricePerMTok: numeric("output_price_per_m_tok", { precision: 20, scale: 8, mode: "number" }).notNull().default(0),
@@ -195,11 +211,12 @@ export const modelsTable = pgTable("models", {
   contextWindow: integer("context_window"),
   maxOutputTokens: integer("max_output_tokens").notNull().default(32000),
   thinking: boolean("thinking").notNull().default(false),
-  /** How reasoning_effort maps to Bedrock; see shared/reasoning.ts REASONING_MODES. */
+  /** How reasoning_effort maps to the upstream; see shared/reasoning.ts REASONING_MODES. */
   reasoningMode: text("reasoning_mode").notNull().default("auto"),
   /** reasoning_effort applied when a request omits it; null leaves the model default. */
   defaultReasoningEffort: text("default_reasoning_effort"),
   managedCache: boolean("managed_cache").notNull().default(false),
+  /** Bedrock: AWS region override. Vertex AI: location override. Null uses the provider's default. */
   region: text("region"),
   enabled: boolean("enabled").notNull().default(true),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().$defaultFn(() => new Date()),
@@ -334,4 +351,22 @@ export const reasoningReplayEntriesTable = pgTable("reasoning_replay_entries", {
 }, (table) => [
   uniqueIndex("reasoning_replay_entries_lookup_unique").on(table.userId, table.modelId, table.lookupKey),
   index("reasoning_replay_entries_expires_idx").on(table.expiresAt),
+]);
+
+// Gemini thought signatures that Vertex AI returned with tool calls and
+// answers. Gemini rejects a tool call sent back without its signature, and
+// OpenAI-format clients drop them, so the gateway puts them back. Rows expire
+// after days of disuse, like replayed reasoning.
+export const thoughtSignaturesTable = pgTable("thought_signatures", {
+  userId: text("user_id").notNull().references(() => userTable.id, { onDelete: "cascade" }),
+  /** Upstream model ID; a signature is only sent back to the model that produced it. */
+  modelId: text("model_id").notNull(),
+  /** `tool:<tool call ID>` or `text:<sha256 of the answer text>`. */
+  lookupKey: text("lookup_key").notNull(),
+  signature: text("signature").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().$defaultFn(() => new Date()),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.userId, table.modelId, table.lookupKey] }),
+  index("thought_signatures_expires_idx").on(table.expiresAt),
 ]);

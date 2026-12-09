@@ -1,7 +1,8 @@
 /**
  * OpenAI-compatible Chat Completions API handler
  * 
- * Translates OpenAI format to AWS Bedrock Converse API and back.
+ * Translates OpenAI format to AWS Bedrock Converse API and back, or sends
+ * Vertex AI models to Vertex's OpenAI-compatible endpoint (see vertex.ts).
  */
 import {
   ConverseCommand,
@@ -43,10 +44,12 @@ import { fetchRemoteImages } from "./remote-image";
 import { addConverseCachePoints } from "./transform/cache-converse";
 import { extractConverseCacheUsage, extractStreamingCacheUsage, emptyCacheUsage } from "./transform/cache-usage";
 import type { CacheUsage } from "./transform/cache-usage";
-import type { OpenAIChatCompletionChunk, OpenAICreditUsage, OpenAIToolCallDelta, OpenAIChatCompletionRequest, OpenAIError, OpenAIErrorType } from "./transform/types";
+import type { OpenAIChatCompletionChunk, OpenAIToolCallDelta, OpenAIChatCompletionRequest, OpenAIError, OpenAIErrorType } from "./transform/types";
 import { generateChatCompletionId, unixTimestamp, mapStopReason } from "./transform/utils";
 import { getBedrockClient } from "../bedrock";
 import { isControllerClosedError } from "../stream-utils";
+import { errorResponse, logUpstreamError, playgroundCreditUsage, STREAM_INTERRUPTED_MESSAGE, type MappedUpstreamError } from "./responses";
+import { handleVertexChatCompletion } from "./vertex";
 import {
   describeError,
   isUnreadableUpstreamResponse,
@@ -91,27 +94,6 @@ async function sendWithReplayFallback<T>(attempt: BedrockAttempt, send: (input: 
 }
 
 /**
- * Create an OpenAI-style error response
- */
-function errorResponse(
-  message: string,
-  type: OpenAIErrorType,
-  status: number,
-  code?: string,
-  param?: string | null,
-): Response {
-  const error: OpenAIError = {
-    error: {
-      message,
-      type,
-      code: code ?? null,
-      ...(param !== undefined && { param }),
-    },
-  };
-  return Response.json(error, { status });
-}
-
-/**
  * Warn when a response ended for a reason other than finishing its turn or
  * calling a tool, such as a content filter, guardrail or output limit.
  */
@@ -129,15 +111,6 @@ const BEDROCK_ERRORS = new Map<string, { status: number; type: OpenAIErrorType; 
   ["ModelTimeoutException", { status: 408, type: "timeout_error", code: "timeout" }],
   ["ServiceUnavailableException", { status: 503, type: "server_error", code: "service_unavailable" }],
 ]);
-
-interface MappedUpstreamError {
-  status: number;
-  type: OpenAIErrorType;
-  code: string;
-  message: string;
-  /** provider: an answer from Bedrock; unavailable: Bedrock could not be reached; unexpected: the gateway's own failure. */
-  kind: "provider" | "unavailable" | "unexpected";
-}
 
 /**
  * Map a failed upstream call to the error a client gets. Bedrock's exceptions
@@ -163,18 +136,6 @@ function mapUpstreamError(error: unknown): MappedUpstreamError {
   return { status: 500, type: "server_error", code: "internal_error", message: "Internal server error", kind: "unexpected" };
 }
 
-/** Log a failed upstream call with the request it belongs to; upstream addresses stay here. */
-function logUpstreamError(mapped: MappedUpstreamError, error: unknown, requestId: string, modelId: string, streaming: boolean): void {
-  const context = `request=${requestId} model=${modelId} stream=${streaming} status=${mapped.status} code=${mapped.code}`;
-  if (mapped.kind === "unexpected") {
-    console.error(`[OpenAI Proxy] Request failed: ${context}`, error);
-  } else if (mapped.kind === "unavailable") {
-    console.error(`[OpenAI Proxy] Upstream unavailable: ${context} error=${describeError(error)}`);
-  } else {
-    (mapped.status >= 500 ? console.error : console.warn)(`[OpenAI Proxy] Upstream error: ${context} error=${describeError(error)}`);
-  }
-}
-
 /**
  * The upstream's own message for an error it sent: an exception event of the
  * stream, which the SDK throws as the event's bare structure, or an answer.
@@ -183,8 +144,6 @@ function upstreamExceptionMessage(error: unknown): string | undefined {
   const fromEvent = !(error instanceof Error) && error !== null && typeof error === "object";
   return fromEvent || isUpstreamAnswer(error) ? upstreamMessage(error) : undefined;
 }
-
-const STREAM_INTERRUPTED_MESSAGE = "The upstream model provider's stream ended before the response was complete";
 
 /**
  * The error event that ends a stream the upstream cut off before messageStop:
@@ -322,6 +281,18 @@ export async function handleOpenAIProxy(
     }
   }
 
+  // Vertex AI models take OpenAI's format; their path builds, sends and bills the request.
+  if (model.provider === "vertex") {
+    try {
+      return await handleVertexChatCompletion({ body, model, alias: resolved.alias, principal, requestId, remoteImages, signal: request.signal });
+    } catch (error) {
+      if (error instanceof ImageInputError) {
+        return errorResponse(error.message, "invalid_request_error", 400, error.code, error.param ?? null);
+      }
+      throw error;
+    }
+  }
+
   let bedrockRequest: ReturnType<typeof transformRequest>;
   try {
     bedrockRequest = transformRequest({
@@ -393,20 +364,6 @@ export async function handleOpenAIProxy(
     logUpstreamError(mapped, error, requestId, modelInfo.modelId, streaming);
     return errorResponse(mapped.message, mapped.type, mapped.status, mapped.code);
   }
-}
-
-function playgroundCreditUsage(settlement: {
-  actualCost: number;
-  creditsCharged: number;
-  balanceAfter: number;
-  partiallyCharged: boolean;
-}): OpenAICreditUsage {
-  return {
-    actual_cost: settlement.actualCost,
-    credits_charged: settlement.creditsCharged,
-    balance_after: settlement.balanceAfter,
-    partially_charged: settlement.partiallyCharged,
-  };
 }
 
 /**

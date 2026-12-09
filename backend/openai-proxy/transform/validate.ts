@@ -9,6 +9,7 @@ import { imageUrlKind } from "../images";
 import type {
   OpenAIChatCompletionRequest,
   OpenAIContentPart,
+  OpenAIExtraContent,
   OpenAIMessage,
   OpenAIRefusalContentPart,
   OpenAITextContentPart,
@@ -65,8 +66,16 @@ function toolCalls(value: unknown, param: string): OpenAIToolCall[] | undefined 
     if (typeof call.id !== "string" || !call.id) throw new RequestValidationError(`${callParam}.id must be a non-empty string`, `${callParam}.id`);
     const args = call.function.arguments;
     const serialized = args === undefined || args === null ? "{}" : typeof args === "string" ? args : JSON.stringify(args);
-    return { id: call.id, type: "function", function: { name: call.function.name, arguments: serialized } };
+    const extra = extraContent(call.extra_content);
+    return { id: call.id, type: "function", function: { name: call.function.name, arguments: serialized }, ...(extra && { extra_content: extra }) };
   });
+}
+
+/** A Gemini thought signature a client sent back (`extra_content.google.thought_signature`), kept for Vertex AI. */
+function extraContent(value: unknown): OpenAIExtraContent | undefined {
+  if (!isObject(value) || !isObject(value.google)) return undefined;
+  const signature = value.google.thought_signature;
+  return typeof signature === "string" && signature ? { google: { thought_signature: signature } } : undefined;
 }
 
 function validateMessage(message: unknown, index: number): OpenAIMessage {
@@ -101,7 +110,8 @@ function validateMessage(message: unknown, index: number): OpenAIMessage {
           },
         });
       } else throw new RequestValidationError(`${contentParam} is invalid`, contentParam);
-      return { role: "assistant", content: normalized, ...(calls && { tool_calls: calls }), ...(name && { name }) };
+      const extra = extraContent(message.extra_content);
+      return { role: "assistant", content: normalized, ...(calls && { tool_calls: calls }), ...(name && { name }), ...(extra && { extra_content: extra }) };
     }
     case "tool": {
       if (typeof message.tool_call_id !== "string" || !message.tool_call_id) {

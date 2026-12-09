@@ -1,10 +1,11 @@
 // Models, aliases and apps: the model catalog API clients see at /v1/models.
 import { ALIAS_ID_PATTERN, APP_NAME_PATTERN, DEFAULT_APP_TIERS } from "../../../shared/alias-contract";
+import { MODEL_PROVIDERS, type ModelProvider } from "../../../shared/model-contract";
 import { EFFORT_LEVELS, REASONING_EFFORT_VALUES, REASONING_MODE_LABELS, REASONING_MODES, type ReasoningMode } from "../../../shared/reasoning";
 import { call, type ManagementClient } from "../client";
 import { CliError, UsageError } from "../errors";
 import type { Command, CommandContext, CommandGroup, OptionSpec, OptionValue } from "../framework";
-import { confirm, listOption, optionalAmount, optionalBoolean, optionalInteger, parseAmount, parseInteger, parseRegion, stringOption, YES_OPTION } from "../inputs";
+import { confirm, listOption, optionalAmount, optionalBoolean, optionalInteger, parseAmount, parseInteger, parseRegion, parseVertexLocation, stringOption, YES_OPTION } from "../inputs";
 import { formatInteger, formatPrice, formatTime, printJson, printList, renderDetails, renderTable, type Column } from "../output";
 import { listAliases, listApps, listModels, resolveAlias, resolveApp, resolveModel, type Alias, type App, type Model } from "../resources";
 import { parseChoice, report } from "./common";
@@ -43,10 +44,12 @@ function nullableTokens(flag: string, value: OptionValue): number | null | undef
   if (text === undefined) return undefined;
   return CLEAR_VALUES.has(text.trim().toLowerCase()) ? null : parseInteger(flag, text, 1, MAX_TOKENS);
 }
-function nullableRegion(value: OptionValue): string | null | undefined {
+/** --region: an AWS region for Bedrock models, a Vertex AI location for Vertex AI models, or null for '' or default. */
+function nullableRegion(value: OptionValue, provider: ModelProvider): string | null | undefined {
   const text = stringOption(value);
   if (text === undefined) return undefined;
-  return DEFAULT_VALUES.has(text.trim().toLowerCase()) ? null : parseRegion("region", text);
+  if (DEFAULT_VALUES.has(text.trim().toLowerCase())) return null;
+  return provider === "vertex" ? parseVertexLocation("region", text) : parseRegion("region", text);
 }
 /** An effort from `values`, or null for '' or default. */
 function nullableEffort(context: CommandContext, flag: string, value: OptionValue, values: readonly string[]): string | null | undefined {
@@ -64,7 +67,8 @@ function setDefined(target: Record<string, unknown>, key: string, value: unknown
 // ---------------------------------------------------------------- models
 
 const MODEL_OPTIONS: Record<string, OptionSpec> = {
-  "model-id": { type: "string", value: "<id>", description: "Bedrock model ID, inference profile ID or ARN; also the model ID API clients use" },
+  provider: { type: "string", value: "<provider>", description: `Upstream provider: ${MODEL_PROVIDERS.join(" or ")} (Google Vertex AI); new models default to bedrock` },
+  "model-id": { type: "string", value: "<id>", description: "Bedrock model ID, inference profile ID or ARN, or Vertex AI model ID (gemini-4-neon); also the model ID API clients use" },
   name: { type: "string", value: "<name>", description: "Display name" },
   description: { type: "string", value: "<text>", description: "Description ('' clears it)" },
   "input-price": { type: "string", value: "<usd>", description: "Input price per million tokens" },
@@ -74,17 +78,27 @@ const MODEL_OPTIONS: Record<string, OptionSpec> = {
   "cache-write-1h-price": { type: "string", value: "<usd>", description: "1-hour cache write price per million tokens ('' or none clears it)" },
   "context-window": { type: "string", value: "<tokens>", description: "Context window shown to users ('' or none clears it)" },
   "max-output-tokens": { type: "string", value: "<tokens>", description: "Upper bound for output tokens per request (default 32000)" },
-  region: { type: "string", value: "<region>", description: "AWS region for this model ('' or default: the AWS default region)" },
+  region: { type: "string", value: "<region>", description: "Bedrock: AWS region; Vertex AI: location (global, eu, us or a region). '' or default: the configured default" },
   thinking: { type: "string", value: "<bool>", description: "Honor reasoning_effort requests (reasoning controls)" },
-  "reasoning-mode": { type: "string", value: "<mode>", description: `How effort is sent to Bedrock: ${REASONING_MODES.join(", ")} (auto detects it from the model ID)` },
+  "reasoning-mode": { type: "string", value: "<mode>", description: `How effort is sent upstream: ${REASONING_MODES.join(", ")} (auto detects it from the model ID)` },
   "default-effort": { type: "string", value: "<effort>", description: `Effort when a request has none: ${REASONING_EFFORT_VALUES.join(", ")}, or default (leave it to the request)` },
-  "managed-cache": { type: "string", value: "<bool>", description: "Insert prompt cache points into requests" },
+  "managed-cache": { type: "string", value: "<bool>", description: "Bedrock: insert prompt cache points into requests (Vertex AI caches implicitly)" },
 };
 
-/** The management API fields that the given model options set. */
-function modelChanges(context: CommandContext): Record<string, unknown> {
+/** The provider --provider names, if given. */
+function providerOption(context: CommandContext): ModelProvider | undefined {
+  return parseChoice(context, "provider", stringOption(context.options.provider), MODEL_PROVIDERS);
+}
+
+/**
+ * The management API fields that the given model options set. `provider` is the
+ * model's provider (after the change), which decides how --region is checked;
+ * when it is not known yet, --region is left for the caller.
+ */
+function modelChanges(context: CommandContext, provider: ModelProvider | undefined): Record<string, unknown> {
   const options = context.options;
   const changes: Record<string, unknown> = {};
+  setDefined(changes, "provider", providerOption(context));
   const modelId = stringOption(options["model-id"]);
   if (modelId !== undefined) changes.modelId = modelId.trim();
   const name = stringOption(options.name);
@@ -97,7 +111,7 @@ function modelChanges(context: CommandContext): Record<string, unknown> {
   setDefined(changes, "cacheWrite1hPricePerMTok", nullablePrice("cache-write-1h-price", options["cache-write-1h-price"]));
   setDefined(changes, "contextWindow", nullableTokens("context-window", options["context-window"]));
   setDefined(changes, "maxOutputTokens", optionalInteger("max-output-tokens", options["max-output-tokens"], 1, MAX_TOKENS));
-  setDefined(changes, "region", nullableRegion(options.region));
+  if (provider) setDefined(changes, "region", nullableRegion(options.region, provider));
   setDefined(changes, "thinking", optionalBoolean("thinking", options.thinking));
   setDefined(changes, "reasoningMode", parseChoice(context, "reasoning-mode", stringOption(options["reasoning-mode"]), REASONING_MODES));
   setDefined(changes, "defaultReasoningEffort", nullableEffort(context, "default-effort", options["default-effort"], REASONING_EFFORT_VALUES));
@@ -108,6 +122,7 @@ function modelChanges(context: CommandContext): Record<string, unknown> {
 const MODEL_COLUMNS: Column<Model>[] = [
   { header: "ID", value: (model) => model.id, wide: true },
   { header: "NAME", value: (model) => model.name, maxWidth: 32 },
+  { header: "PROVIDER", value: (model) => model.provider },
   { header: "MODEL-ID", value: (model) => model.modelId, maxWidth: 60 },
   { header: "ENABLED", value: (model) => model.enabled },
   { header: "AVAILABLE", value: (model) => model.available },
@@ -128,13 +143,21 @@ const MODEL_COLUMNS: Column<Model>[] = [
 function modelState(model: Model): string {
   if (model.available) return "yes";
   if (!model.enabled) return "no (disabled)";
-  return model.provider === "bedrock" ? "no (/v1/models doesn't list it)" : `no (provider ${model.provider} is not served)`;
+  return (MODEL_PROVIDERS as readonly string[]).includes(model.provider) ? "no (/v1/models doesn't list it)" : `no (provider ${model.provider} is not served)`;
+}
+
+const PROVIDER_NAMES: Record<string, string> = { bedrock: "Amazon Bedrock", vertex: "Google Vertex AI" };
+
+/** The aigctl command that tests a model of this provider. */
+function testCommand(provider: string): string {
+  return provider === "vertex" ? "aigctl vertex test" : "aigctl aws test";
 }
 
 function modelDetails(model: Model, aliases: readonly Alias[]): string {
   const mode = REASONING_MODE_LABELS[model.reasoningMode as ReasoningMode] ?? model.reasoningMode;
   return renderDetails([
     ["ID", model.id],
+    ["Provider", PROVIDER_NAMES[model.provider] ?? model.provider],
     ["Model ID", model.modelId],
     ["Name", model.name],
     ["Description", model.description],
@@ -147,7 +170,7 @@ function modelDetails(model: Model, aliases: readonly Alias[]): string {
     ["Cache write price (1 h)", model.cacheWrite1hPricePerMTok === null ? "-" : `${formatPrice(model.cacheWrite1hPricePerMTok)} per million tokens`],
     ["Context window", formatInteger(model.contextWindow)],
     ["Max output tokens", formatInteger(model.maxOutputTokens)],
-    ["Region", model.region || "AWS default region"],
+    model.provider === "vertex" ? ["Location", model.region || "Vertex AI default location"] : ["Region", model.region || "AWS default region"],
     ["Reasoning controls", model.thinking],
     ["Reasoning control", mode],
     ["Default effort", model.defaultReasoningEffort ?? "request's choice"],
@@ -171,7 +194,7 @@ const modelsGet: Command = {
   name: "get",
   summary: "Show a model",
   usage: "<model>",
-  details: "<model> is the model's ID, Bedrock model ID or name.",
+  details: "<model> is the model's ID, provider model ID or name.",
   async run(context) {
     const client = await context.client();
     const model = await resolveModel(client, context.args[0]!);
@@ -183,17 +206,18 @@ const modelsGet: Command = {
 
 const modelsCreate: Command = {
   name: "create",
-  summary: "Add a Bedrock model with its prices",
-  details: `Requests for the model go to --model-id, which API clients also use as the model ID. Prices are USD per
-million tokens and set what each request costs in credits. The model is enabled unless --disabled is given.
-Check that Bedrock accepts it with 'aigctl aws test <model>'.`,
+  summary: "Add a Bedrock or Vertex AI model with its prices",
+  details: `Requests for the model go to --model-id at --provider (bedrock unless given), and API clients also use it as the
+model ID. Prices are USD per million tokens and set what each request costs in credits. The model is enabled unless
+--disabled is given. Check that the provider accepts it with 'aigctl aws test <model>' or 'aigctl vertex test <model>'.`,
   options: { ...MODEL_OPTIONS, disabled: { type: "boolean", description: "Add the model disabled" } },
   examples: [
     "aigctl models create --model-id us.anthropic.claude-opus-4-6-v1 --name 'Claude Opus 4.6' --input-price 5 --output-price 25 \\\n    --cache-read-price 0.5 --cache-write-5m-price 6.25 --thinking on --max-output-tokens 128000",
     "aigctl models create --model-id amazon.nova-pro-v1:0 --name 'Nova Pro' --input-price 0.8 --output-price 3.2 --region us-east-1",
+    "aigctl models create --provider vertex --model-id gemini-4-neon --name 'Gemini 4 Neon' --input-price 3.3 --output-price 16.5 \\\n    --cache-read-price 0.165 --region eu --thinking on --context-window 1048576 --max-output-tokens 65536",
   ],
   async run(context) {
-    const changes = modelChanges(context);
+    const changes = modelChanges(context, providerOption(context) ?? "bedrock");
     if (!changes.modelId) throw new UsageError("--model-id is required", context.commandName);
     if (changes.inputPricePerMTok === undefined || changes.outputPricePerMTok === undefined) {
       throw new UsageError("--input-price and --output-price are required (USD per million tokens; 0 makes requests free)", context.commandName);
@@ -201,7 +225,7 @@ Check that Bedrock accepts it with 'aigctl aws test <model>'.`,
     changes.name ??= changes.modelId;
     if (context.options.disabled === true) changes.enabled = false;
     const { data } = await call<{ data: Model }>(await context.client(), "POST", "/models", { json: changes });
-    report(context, `Added model ${data.name}${data.enabled ? `: API clients use the model ID ${data.modelId}` : ` (${data.modelId}), disabled`}. Test it with 'aigctl aws test ${data.modelId}'.`, data);
+    report(context, `Added model ${data.name}${data.enabled ? `: API clients use the model ID ${data.modelId}` : ` (${data.modelId}), disabled`}. Test it with '${testCommand(data.provider)} ${data.modelId}'.`, data);
   },
 };
 
@@ -209,15 +233,20 @@ const modelsUpdate: Command = {
   name: "update",
   summary: "Change a model's settings or prices",
   usage: "<model>",
-  details: `<model> is the model's ID, Bedrock model ID or name. Changing --model-id also changes the model ID API clients use.
+  details: `<model> is the model's ID, provider model ID or name. Changing --model-id also changes the model ID API clients use.
+--region takes an AWS region for Bedrock models and a Vertex AI location for Vertex AI models.
 Changes that would make one of the model's aliases invalid are refused.`,
   options: MODEL_OPTIONS,
   examples: ["aigctl models update us.anthropic.claude-opus-4-6-v1 --input-price 4 --output-price 20", "aigctl models update 'Claude Opus 4.6' --region '' --default-effort high"],
   async run(context) {
-    const changes = modelChanges(context);
-    if (!Object.keys(changes).length) throw new UsageError("Nothing to change: pass at least one option", context.commandName);
+    const provider = providerOption(context);
+    // Without --provider, --region is checked once the model's provider is known.
+    const changes = modelChanges(context, provider);
+    if (!Object.keys(changes).length && stringOption(context.options.region) === undefined) throw new UsageError("Nothing to change: pass at least one option", context.commandName);
     const client = await context.client();
     const model = await resolveModel(client, context.args[0]!);
+    const effective = provider ?? (model.provider === "vertex" ? "vertex" : "bedrock");
+    setDefined(changes, "region", nullableRegion(context.options.region, effective));
     const { data } = await call<{ data: Model }>(client, "PATCH", `/models/${encodeURIComponent(model.id)}`, { json: changes });
     report(context, `Updated model ${data.name} (${data.modelId}).`, data);
   },
@@ -256,8 +285,9 @@ const modelsDelete: Command = {
 
 export const modelsGroup: CommandGroup = {
   name: "models",
-  summary: "Bedrock models: prices, limits, regions and reasoning",
-  details: `Commands that take <model> accept a model's ID, Bedrock model ID or name. Test a model with 'aigctl aws test <model>'.
+  summary: "Bedrock and Vertex AI models: prices, limits, regions and reasoning",
+  details: `Commands that take <model> accept a model's ID, provider model ID or name. Test a model with 'aigctl aws test <model>'
+(Bedrock) or 'aigctl vertex test <model>' (Vertex AI).
 Aliases ('aigctl aliases') and apps ('aigctl apps') give models more public model IDs.`,
   commands: [modelsList, modelsGet, modelsCreate, modelsUpdate, modelsToggle(true), modelsToggle(false), modelsDelete],
 };
@@ -277,7 +307,7 @@ function reasoningSource(context: CommandContext, value: OptionValue): "alias" |
 const ALIAS_OPTIONS: Record<string, OptionSpec> = {
   name: { type: "string", value: "<name>", description: "Display name" },
   description: { type: "string", value: "<text>", description: "Description ('' clears it)" },
-  upstream: { type: "string", value: "<model>", description: "The model requests go to (ID, Bedrock model ID or name)" },
+  upstream: { type: "string", value: "<model>", description: "The model requests go to (ID, provider model ID or name)" },
   reasoning: { type: "string", value: "<who>", description: "pinned (default): the alias sets thinking and effort; client: requests choose reasoning_effort" },
   thinking: { type: "string", value: "<bool>", description: "Pinned aliases: think before answering" },
   effort: { type: "string", value: "<effort>", description: `Pinned aliases: ${EFFORT_LEVELS.join(", ")}; default sets none (only with --thinking off)` },

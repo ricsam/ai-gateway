@@ -10,8 +10,11 @@ import { ManagementAuthError, MANAGEMENT_SCOPES, requireManagementPrincipal, req
 import { fetchOidcDiscoveryMetadata, oidcDiscoveryUrl, requiresAuthorizationResponseIssuer } from "./oidc-metadata";
 import {
   apiKeysTable, applicationSettingsTable, auditEventsTable, authProvidersTable, awsConfigurationTable, brandingAssetsTable,
-  creditEventsTable, groupMembersTable, groupsTable, managementApiKeysTable, reasoningReplayEntriesTable, userTable,
+  creditEventsTable, groupMembersTable, groupsTable, managementApiKeysTable, reasoningReplayEntriesTable, userTable, vertexConfigurationTable,
 } from "./schema";
+import {
+  invalidateVertexCredentials, isVertexLocation, isVertexProjectId, testVertexModel, VERTEX_API_KEY_CONTEXT, VertexApiError, VertexNotConfiguredError,
+} from "./vertex";
 import { applySecretWrite, maskAccessKey, secretStatus, type SecretWrite } from "./settings-crypto";
 import resetCredits from "./jobs/reset-credits";
 import {
@@ -82,6 +85,11 @@ function secretWrite(value: unknown): SecretWrite | undefined {
 }
 
 const managementSecurity = [{ cookieSession: [] }, { managementKey: [] }];
+/** The Vertex AI configuration as the API shows it: the API key only as configured or not. */
+function vertexDto(vertex: typeof vertexConfigurationTable.$inferSelect) {
+  return { revision: vertex.revision, projectId: vertex.projectId, defaultLocation: vertex.defaultLocation, apiKey: secretStatus(vertex.apiKeyEnvelope),
+    lastTestedAt: vertex.lastTestedAt, lastTestSucceeded: vertex.lastTestSucceeded, lastTestMessage: vertex.lastTestMessage };
+}
 /** The credit fields of users, as their create and update operations take them. */
 const USER_CREDIT_FIELDS = "Credits are USD. `creditBalance` is the balance; changing it records an administrator adjustment. `defaultMonthlyCredits` are the monthly credits, and `monthlyCreditMode` says what the monthly run does with them: `reset` (the default) replaces the balance with them, so unspent credits expire; `rollover` adds them to the balance, so unspent credits carry over, up to `rolloverCap` when it is set (null: no cap). `monthlySpendLimit` caps the metered usage charged in a UTC calendar month whatever the balance (null: no limit). Users also include `monthlySpendRemaining`, what the limit leaves this month (null without a limit), and `monthlyCreditsAppliedAt`, when the monthly run last applied their monthly credits.";
 /** An OpenAPI request body from the zod schema that validates it. */
@@ -157,6 +165,11 @@ const OPENAPI = {
     "/settings": { get: { summary: "Get runtime inference settings" }, put: { summary: "Update runtime inference settings (shares the branding revision)" } },
     "/aws": { get: { summary: "Get redacted AWS configuration" }, put: { summary: "Update AWS configuration" } },
     "/aws/test": { post: { summary: "Test configured AWS credentials against a Bedrock model" } },
+    "/vertex": {
+      get: { summary: "Get redacted Google Vertex AI configuration", description: "Returns `revision`, `projectId`, `defaultLocation`, `apiKey: { configured }` and the last connection test. The API key is never returned." },
+      put: { summary: "Update Google Vertex AI configuration", description: "Takes `revision`, and any of `projectId`, `defaultLocation` (global, a multi-region such as eu or us, or a region such as europe-west4) and `apiKey` (a secret write: preserve, replace or clear). The API key is an API key bound to a service account and restricted to aiplatform.googleapis.com." },
+    },
+    "/vertex/test": { post: { summary: "Test the Vertex AI configuration against a model", description: "Takes `modelId` (such as gemini-4-neon) and optionally `location`." } },
     "/models": {
       get: { summary: "List configured models", description: "Ordered by name. `available` is true when API clients can use the model: it is enabled and /v1/models lists it." },
       post: { summary: "Create a model", description: "`modelId` is the Bedrock model ID, inference profile or ARN, and also the model's public ID. Prices are USD per million tokens.", requestBody: jsonBody(modelCreateSchema.strict()) },
@@ -487,6 +500,53 @@ export async function handleManagementApi(request: Request, options: ManagementA
       try { const client = await getBedrockClient(data.region); await client.send(new ConverseCommand({ modelId: data.modelId.trim(), messages: [{ role: "user", content: [{ text: "Reply OK" }] }], inferenceConfig: { maxTokens: 8 } }));
         await db.update(awsConfigurationTable).set({ lastTestedAt: testedAt, lastTestSucceeded: true, lastTestMessage: "Connection succeeded" }).where(eq(awsConfigurationTable.id, "main")); await audit(principal, requestId, "aws.test.succeeded", "aws_configuration", "main", { modelId: data.modelId }); return response(requestId, { success: true, message: "Connection succeeded" });
       } catch (error) { const message = error instanceof ProviderNotConfiguredError ? error.message : "Bedrock connection test failed"; await db.update(awsConfigurationTable).set({ lastTestedAt: testedAt, lastTestSucceeded: false, lastTestMessage: message }).where(eq(awsConfigurationTable.id, "main")); await audit(principal, requestId, "aws.test.failed", "aws_configuration", "main", { modelId: data.modelId }); return failure(requestId, 400, "aws_test_failed", message); }
+    }
+
+    if (path === "/vertex" && request.method === "GET") {
+      await authorize("vertex.read");
+      const [vertex] = await db.select().from(vertexConfigurationTable).where(eq(vertexConfigurationTable.id, "main")).limit(1);
+      return response(requestId, { data: vertex && vertexDto(vertex) });
+    }
+    if (path === "/vertex" && request.method === "PUT") {
+      const principal = await authorize("vertex.write"); const data = await body<any>(request);
+      const [current] = await db.select().from(vertexConfigurationTable).where(eq(vertexConfigurationTable.id, "main")).limit(1);
+      if (!current || data.revision !== current.revision) return failure(requestId, 409, "revision_conflict", "Vertex AI configuration has changed");
+      const text = (value: unknown, fallback: string | null) => value === undefined ? fallback : typeof value === "string" ? value.trim() || null : null;
+      const projectId = text(data.projectId, current.projectId);
+      const defaultLocation = text(data.defaultLocation, current.defaultLocation);
+      if (projectId && !isVertexProjectId(projectId)) return failure(requestId, 400, "validation_error", "Project ID must be a Google Cloud project ID or number");
+      if (defaultLocation && !isVertexLocation(defaultLocation)) return failure(requestId, 400, "validation_error", "Default location must be global, a multi-region such as eu or us, or a region such as europe-west4");
+      const apiKeyEnvelope = await applySecretWrite(current.apiKeyEnvelope, secretWrite(data.apiKey), VERTEX_API_KEY_CONTEXT);
+      if (apiKeyEnvelope && !projectId) return failure(requestId, 400, "validation_error", "A project ID is required with an API key");
+      const vertex = await db.transaction(async (tx) => {
+        const [changed] = await tx.update(vertexConfigurationTable).set({ projectId, defaultLocation, apiKeyEnvelope, revision: current.revision + 1, updatedAt: new Date() }).where(eq(vertexConfigurationTable.id, "main")).returning();
+        await tx.insert(auditEventsTable).values({ actorType: principal.actorType, actorId: principal.actorId, action: "vertex.updated", targetType: "vertex_configuration", targetId: "main", requestId, metadata: { configured: Boolean(apiKeyEnvelope), projectId, defaultLocation } });
+        return changed!;
+      });
+      invalidateVertexCredentials();
+      return response(requestId, { data: vertexDto(vertex) });
+    }
+    if (path === "/vertex/test" && request.method === "POST") {
+      const principal = await authorize("vertex.write"); const data = await body<{ modelId: string; location?: string }>(request); const testedAt = new Date();
+      if (!data.modelId?.trim()) return failure(requestId, 400, "validation_error", "A Vertex AI model is required for the connection test");
+      if (data.location && !isVertexLocation(data.location)) return failure(requestId, 400, "validation_error", "Location must be global, a multi-region such as eu or us, or a region such as europe-west4");
+      const record = async (succeeded: boolean, message: string) => {
+        await db.update(vertexConfigurationTable).set({ lastTestedAt: testedAt, lastTestSucceeded: succeeded, lastTestMessage: message }).where(eq(vertexConfigurationTable.id, "main"));
+        await audit(principal, requestId, succeeded ? "vertex.test.succeeded" : "vertex.test.failed", "vertex_configuration", "main", { modelId: data.modelId });
+      };
+      try {
+        const result = await testVertexModel(data.modelId, "Reply OK", data.location);
+        const message = `Connection succeeded (${result.location})`;
+        await record(true, message);
+        return response(requestId, { success: true, message });
+      } catch (error) {
+        // Vertex's own messages (permission denied, model not found) name no secrets and say what to fix.
+        const message = error instanceof VertexNotConfiguredError ? error.message
+          : error instanceof VertexApiError ? `Vertex AI connection test failed: ${error.message}`.slice(0, 500)
+            : "Vertex AI connection test failed";
+        await record(false, message);
+        return failure(requestId, 400, "vertex_test_failed", message);
+      }
     }
 
     const catalogMatch = path.match(/^\/(models|model-aliases|model-apps)(?:\/([^/]+))?$/);

@@ -3,11 +3,11 @@ title: "Models and AWS"
 description: "Configure encrypted Bedrock credentials, model IDs, regions, limits, pricing, and caching."
 ---
 
-The enabled model catalog is shared by the public API and the built-in playground. All inference is routed to AWS Bedrock.
+The enabled model catalog is shared by the public API and the built-in playground. Each model is served by AWS Bedrock or by Google Vertex AI; this page covers the catalog and Bedrock, and [Google Vertex AI](/docs/administration/vertex-ai) covers Vertex AI models such as Gemini.
 
 ## Configure Bedrock credentials
 
-Open **Admin → Branding & AWS** and provide:
+Open **Admin → Branding & providers → AWS Bedrock** and provide:
 
 - A default AWS region, such as `us-east-1`.
 - A static access key ID.
@@ -26,17 +26,18 @@ Open **Admin → Models** and configure:
 
 | Field | Purpose |
 | --- | --- |
-| Bedrock model ID | Exact model, inference profile, or provisioned-throughput identifier sent to AWS |
+| Provider | **Amazon Bedrock** (the default) or **Google Vertex AI** (see [Google Vertex AI](/docs/administration/vertex-ai)) |
+| Bedrock model ID | Exact model, inference profile, or provisioned-throughput identifier sent to AWS (**Vertex AI model ID** for Vertex AI models) |
 | Display name | Human-readable label in the dashboard, and the model's `name` in [`/v1/models`](/docs/chat-completions#listing-models) |
 | Input/output price | USD per million tokens used for credit settlement, and `pricing.input_per_million` / `pricing.output_per_million` in [`/v1/models`](/docs/chat-completions#listing-models) |
 | Cache prices | Optional read, 5-minute write, and 1-hour write prices per million tokens, and `pricing.cache_read_per_million`, `pricing.cache_write_per_million`, and `pricing.cache_write_1h_per_million` in [`/v1/models`](/docs/chat-completions#listing-models) (`null` when empty) |
 | Context window | Informational input capacity shown to users, and the model's `context_window` in [`/v1/models`](/docs/chat-completions#listing-models) (`null` when empty) |
 | Max output tokens | Hard upper bound enforced by the proxy (except Amazon Nova 2 at `high` reasoning effort, which rejects an output cap), and the model's `max_output_tokens` in [`/v1/models`](/docs/chat-completions#listing-models) |
-| Region override | Uses a region different from the AWS default |
+| Region override | Uses a region different from the AWS default (**Vertex location override** for Vertex AI models) |
 | Reasoning / effort | Honors `reasoning_effort` requests and enables the two settings below |
-| Reasoning control | How effort is sent to Bedrock; **Automatic** detects it from the model ID |
+| Reasoning control | How effort is sent upstream; **Automatic** detects it from the model ID |
 | Default effort | Effort applied when a request omits `reasoning_effort`; **Model default** leaves it to the request |
-| Managed cache | Inserts supported cache points into Converse and Anthropic Invoke requests |
+| Managed cache | Inserts supported cache points into Converse and Anthropic Invoke requests (Bedrock only; Vertex AI caches implicitly) |
 | Enabled | Makes the model available to API users |
 
 Use **Test model before saving** to verify that the identifier, region, credentials, and Bedrock access are correct.
@@ -59,6 +60,7 @@ With **Reasoning / effort** enabled, API clients and the playground can send `re
 | Claude extended thinking budget | `thinking: {type: "enabled", budget_tokens}` | Claude 4.5 and earlier, Claude 3.7 Sonnet |
 | Amazon Nova reasoning effort | `reasoningConfig.maxReasoningEffort` | Amazon Nova 2 |
 | OpenAI reasoning effort | `reasoning_effort` | OpenAI gpt-oss |
+| Gemini thinking level | Vertex AI `reasoning_effort` (thinking level) | Gemini on [Vertex AI](/docs/administration/vertex-ai#add-a-vertex-ai-model) |
 
 **Automatic** recognizes Bedrock model IDs, cross-Region inference profile IDs (`us.`, `eu.`, `global.`, and similar prefixes), and ARNs that contain the model name. The dialog shows what was detected and which effort levels the model accepts. Unsupported levels in requests are lowered to the nearest supported level. Identifiers that do not reveal the model — for example application inference profile or provisioned-throughput ARNs — keep the historical Claude thinking-budget behavior, so choose the matching control explicitly for them.
 
@@ -79,11 +81,11 @@ The alias saves this choice as `reasoningSource: "alias"` or `"client"`. App tie
 
 ## Image URL downloads
 
-The OpenAI-compatible API accepts images as base64 data URLs or `http(s)` URLs. **Admin → Brand & AWS → Inference → Download image URLs** controls whether the gateway downloads image URLs (enabled by default). Downloads only reach public addresses on default ports, follow at most three re-validated redirects, and are limited to 10 seconds and 3.75 MB per image. Turn downloads off if the deployment must not make outbound requests on behalf of API clients; data URLs keep working. The same setting is available through the management API at `/management/v1/settings`.
+The OpenAI-compatible API accepts images as base64 data URLs or `http(s)` URLs. **Admin → Branding & providers → Inference → Download image URLs** controls whether the gateway downloads image URLs (enabled by default). Downloads only reach public addresses on default ports, follow at most three re-validated redirects, and are limited to 10 seconds and 3.75 MB per image. Turn downloads off if the deployment must not make outbound requests on behalf of API clients; data URLs keep working. The same setting is available through the management API at `/management/v1/settings`.
 
 ## Reasoning replay
 
-Claude builds on its earlier thinking only if its thinking blocks are sent back with later turns, and OpenAI-format clients cannot do that themselves. **Admin → Brand & AWS → Inference → Send Claude's earlier reasoning back** (enabled by default) makes the gateway store the reasoning blocks of every Claude response with thinking on and put them back into the matching assistant turns of later requests. See [Reasoning across turns](/docs/chat-completions#reasoning-across-turns) for what clients need to do.
+Claude builds on its earlier thinking only if its thinking blocks are sent back with later turns, and OpenAI-format clients cannot do that themselves. **Admin → Branding & providers → Inference → Send Claude's earlier reasoning back** (enabled by default) makes the gateway store the reasoning blocks of every Claude response with thinking on and put them back into the matching assistant turns of later requests. See [Reasoning across turns](/docs/chat-completions#reasoning-across-turns) for what clients need to do.
 
 - Stored reasoning is the model's thinking about the conversation, so treat it like conversation content. It belongs to one user and one upstream model, is kept in the `reasoning_replay_entries` table for 7 days after it was last used, and is deleted with its user. Expired rows are removed hourly.
 - Turning the setting off stops storing and replaying reasoning and deletes everything stored; the audit event `settings.updated` records how many entries were deleted. The setting is also available as `reasoningReplayEnabled` at `/management/v1/settings`.

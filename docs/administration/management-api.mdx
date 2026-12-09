@@ -3,7 +3,7 @@ title: "Management API"
 description: "Automate administrative work with scoped management keys."
 ---
 
-The stable management base is `/management/v1`. It covers users, groups, user inference keys, login providers, branding, inference settings, AWS configuration, models, usage, analytics (including [throughput statistics](/docs/administration/models-and-aws#throughput-and-bedrock-quotas) for Bedrock quota requests), management keys, and audit history. The [management CLI](/docs/administration/cli), `aigctl`, runs these operations from a terminal: inside the gateway container without a key, or anywhere with one.
+The stable management base is `/management/v1`. It covers users, groups, user inference keys, login providers, branding, inference settings, AWS and Google Vertex AI configuration, models, usage, analytics (including [throughput statistics](/docs/administration/models-and-aws#throughput-and-bedrock-quotas) for Bedrock quota requests), management keys, and audit history. The [management CLI](/docs/administration/cli), `aigctl`, runs these operations from a terminal: inside the gateway container without a key, or anywhere with one.
 
 ## Create a management key
 
@@ -35,6 +35,7 @@ curl https://gateway.example.com/management/v1/users \
 | Authentication | `auth.read` | `auth.write` |
 | Branding | `branding.read` | `branding.write` |
 | AWS | `aws.read` | `aws.write` |
+| Google Vertex AI | `vertex.read` | `vertex.write` |
 | Models, model aliases and apps | `models.read` | `models.write` |
 | Settings | `settings.read` | `settings.write` |
 | Management keys | `management-keys.read` | `management-keys.write` |
@@ -86,7 +87,7 @@ The model catalog that API clients see at `/v1/models` has three collections, ea
 
 | Collection | Entries |
 | --- | --- |
-| `/models` | Bedrock models with prices (USD per million tokens), limits, region and reasoning controls. `modelId` is the Bedrock model ID, inference profile ID or ARN, and also the model's public ID. |
+| `/models` | Models with their `provider` (`bedrock`, the default, or `vertex`), prices (USD per million tokens), limits, region and reasoning controls. `modelId` is the Bedrock model ID, inference profile ID or ARN, or the Vertex AI model ID, and also the model's public ID. For Vertex AI models, `region` is the Vertex AI location. |
 | `/model-aliases` | Other public model IDs for a model (`upstreamModelId` is the model's `id`), with their own name and reasoning settings: `reasoningSource: "alias"` pins `thinking` and `effort`; `"client"` lets requests choose `reasoning_effort`. |
 | `/model-apps` | Apps whose tiers are public model IDs `<app>-<tier>`, each mapped to an alias by `aliasId`, or unmapped (`null`). Tiers default to `min`, `low`, `medium`, `high` and `max`. |
 
@@ -109,9 +110,26 @@ curl --fail-with-body -X POST \
   https://gateway.example.com/management/v1/model-apps
 ```
 
-`PATCH` takes only the fields to change, and an empty one changes nothing; `null` clears an optional model field (cache prices, `contextWindow`, `description`, `region` for the AWS default region, and `defaultReasoningEffort`), and an app's `tiers` replaces the whole list (tier names must be unique). Unknown fields are refused, naming them, so a misspelled field doesn't silently do nothing. The runtime OpenAPI document describes each request body.
+`PATCH` takes only the fields to change, and an empty one changes nothing; `null` clears an optional model field (cache prices, `contextWindow`, `description`, `region` for the provider's default region or location, and `defaultReasoningEffort`), and an app's `tiers` replaces the whole list (tier names must be unique). Unknown fields are refused, naming them, so a misspelled field doesn't silently do nothing. The runtime OpenAPI document describes each request body.
 
 Public model IDs are unique across models, aliases and app tiers, including disabled ones and unmapped tiers (`409 conflict`). A model that an alias uses and an alias that an app tier uses can't be deleted, and a model change that would make one of its aliases' pinned settings invalid is refused (`409`). Changes are audited as `model.*`, `alias.*` and `app.*` with the entry's public ID or name. `GET /models` has listed models since earlier releases; its entries now also include `available`.
+
+## Google Vertex AI
+
+`/vertex` holds the [Google Vertex AI](/docs/administration/vertex-ai) configuration. `GET /vertex` (`vertex.read`) returns it without the API key:
+
+```json
+{ "data": { "revision": 3, "projectId": "my-project", "defaultLocation": "eu", "apiKey": { "configured": true },
+  "lastTestedAt": "2026-12-09T10:00:00.000Z", "lastTestSucceeded": true, "lastTestMessage": "Vertex AI connection succeeded" } }
+```
+
+`PUT /vertex` (`vertex.write`) takes the current `revision` and the fields to change: `projectId` and `defaultLocation` (`global`, `eu`, `us` or a region; `null` clears them), and `apiKey` as a secret write (`preserve`, `replace` with `value`, or `clear`). It returns the same `data`, `409 revision_conflict` when the revision is stale, and `400 validation_error` when an API key would be stored without a project ID. `POST /vertex/test` (`vertex.write`) with `{ "modelId": "gemini-4-neon", "location": "eu" }` (`location` optional) sends a short request and returns `{ "success": true, "message": "…" }`, or `400 vertex_test_failed` with Vertex AI's message.
+
+```bash
+curl --fail-with-body -X PUT -H "Authorization: Bearer $AI_GATEWAY_MANAGEMENT_KEY" -H 'Content-Type: application/json' \
+  -d "{\"revision\":3,\"projectId\":\"my-project\",\"defaultLocation\":\"eu\",\"apiKey\":{\"operation\":\"replace\",\"value\":\"$VERTEX_API_KEY\"}}" \
+  https://gateway.example.com/management/v1/vertex
+```
 
 ## Analytics time ranges
 

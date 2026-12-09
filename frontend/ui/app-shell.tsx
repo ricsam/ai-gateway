@@ -47,6 +47,6 @@ export const adminLinks = [
   { to: "/admin/analytics" as const, label: "Analytics", icon: IconChartBar },
   { to: "/admin/usage" as const, label: "Ledger", icon: IconChartBar },
   { to: "/admin/authentication" as const, label: "Authentication", icon: IconLockCog },
-  { to: "/admin/settings" as const, label: "Brand & AWS", icon: IconSettings },
+  { to: "/admin/settings" as const, label: "Brand & providers", icon: IconSettings },
   { to: "/admin/security" as const, label: "Keys & Audit", icon: IconShieldLock },
 ];

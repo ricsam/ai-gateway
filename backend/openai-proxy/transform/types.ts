@@ -47,6 +47,11 @@ export interface OpenAITool {
   function: OpenAIFunctionDefinition;
 }
 
+/** Provider-specific content of a message or tool call, as Vertex AI sends it: `{ google: { thought_signature } }`. */
+export interface OpenAIExtraContent {
+  google?: { thought_signature?: string };
+}
+
 export interface OpenAIToolCall {
   id: string;
   type: "function";
@@ -54,6 +59,8 @@ export interface OpenAIToolCall {
     name: string;
     arguments: string;
   };
+  /** Kept from requests for Vertex AI models; ignored for Bedrock. */
+  extra_content?: OpenAIExtraContent;
 }
 
 export interface OpenAIToolCallDelta {
@@ -100,6 +107,8 @@ export interface OpenAIAssistantMessage {
   content?: string | null | Array<OpenAITextContentPart | OpenAIRefusalContentPart>;
   name?: string;
   tool_calls?: OpenAIToolCall[];
+  /** Kept from requests for Vertex AI models; ignored for Bedrock. */
+  extra_content?: OpenAIExtraContent;
 }
 
 export interface OpenAIToolMessage {
@@ -155,6 +164,8 @@ export interface OpenAIUsage {
   prompt_tokens: number;
   completion_tokens: number;
   total_tokens: number;
+  /** Reasoning tokens, included in completion_tokens (Vertex AI models). */
+  completion_tokens_details?: { reasoning_tokens: number };
   prompt_tokens_details?: {
     cached_tokens: number;
     /** LiteLLM extension for newly cached input. */
