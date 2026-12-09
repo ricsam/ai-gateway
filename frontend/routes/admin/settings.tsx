@@ -16,7 +16,12 @@ type Aws = {
   revision: number; defaultRegion: string | null; accessKeyId: string | null; secretAccessKey: { configured: boolean }; sessionToken: { configured: boolean };
   lastTestedAt?: string | null; lastTestSucceeded?: boolean | null; lastTestMessage?: string | null;
 };
-type Model = { id: string; modelId: string; name: string; region: string | null; enabled: boolean };
+type Vertex = {
+  revision: number; projectId: string | null; defaultLocation: string | null; apiKey: { configured: boolean };
+  lastTestedAt?: string | null; lastTestSucceeded?: boolean | null; lastTestMessage?: string | null;
+};
+type Model = { id: string; modelId: string; name: string; provider?: string; region: string | null; enabled: boolean };
+const providerOf = (model: Model) => model.provider ?? "bedrock";
 
 export const Route = createFileRoute("/admin/settings")({ component: Settings });
 
@@ -27,21 +32,26 @@ function Settings() {
   const [inference, setInference] = useState<InferenceSettings | null>(null);
   const [models, setModels] = useState<Model[]>([]);
   const [awsForm, setAwsForm] = useState({ defaultRegion: "", accessKeyId: "", secretAccessKey: "", sessionToken: "" });
+  const [vertex, setVertex] = useState<Vertex | null>(null);
+  const [vertexForm, setVertexForm] = useState({ projectId: "", defaultLocation: "", apiKey: "" });
   const [testModel, setTestModel] = useState("");
+  const [vertexTestModel, setVertexTestModel] = useState("");
   const [message, setMessage] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   const load = async () => {
     try {
-      const [branding, awsResult, modelResult, runtime, inferenceResult] = await Promise.all([
-        managementFetch<{ data: Branding }>("/branding"), managementFetch<{ data: Aws }>("/aws"),
+      const [branding, awsResult, vertexResult, modelResult, runtime, inferenceResult] = await Promise.all([
+        managementFetch<{ data: Branding }>("/branding"), managementFetch<{ data: Aws }>("/aws"), managementFetch<{ data: Vertex }>("/vertex"),
         managementFetch<{ data: Model[] }>("/models"), loadPublicConfig(true),
         managementFetch<{ data: InferenceSettings }>("/settings"),
       ]);
-      setBrand(branding.data); setAws(awsResult.data); setModels(modelResult.data); setPublicConfig(runtime); setInference(inferenceResult.data);
+      setBrand(branding.data); setAws(awsResult.data); setVertex(vertexResult.data); setModels(modelResult.data); setPublicConfig(runtime); setInference(inferenceResult.data);
       setAwsForm((current) => ({ ...current, defaultRegion: awsResult.data.defaultRegion ?? "" }));
-      setTestModel((current) => current || modelResult.data.find((model) => model.enabled)?.modelId || "");
+      setVertexForm((current) => ({ ...current, projectId: vertexResult.data.projectId ?? "", defaultLocation: vertexResult.data.defaultLocation ?? "" }));
+      setTestModel((current) => current || modelResult.data.find((model) => model.enabled && providerOf(model) === "bedrock")?.modelId || "");
+      setVertexTestModel((current) => current || modelResult.data.find((model) => model.enabled && providerOf(model) === "vertex")?.modelId || "");
       setError(null);
     } catch (reason) { setError(reason instanceof Error ? reason.message : "Could not load settings"); }
   };
@@ -62,14 +72,14 @@ function Settings() {
     }, `${kind === "logo" ? "Logo" : "Favicon"} uploaded`);
   };
 
-  if (!brand || !aws) return <p>{error ?? "Loading settings…"}</p>;
+  if (!brand || !aws || !vertex) return <p>{error ?? "Loading settings…"}</p>;
   const saveInference = (change: Partial<Omit<InferenceSettings, "revision">>, success: string) => void run(async () => {
     // Branding and inference settings share one application-settings revision.
     const result = await managementFetch<{ data: InferenceSettings }>("/settings", { method: "PUT", body: JSON.stringify({ revision: brand.revision, ...change }) });
     setInference(result.data); setBrand({ ...brand, revision: result.data.revision });
   }, success);
   return <div className="space-y-5">
-    <div><h1 className="text-2xl font-semibold">Branding & AWS</h1><p className="text-sm text-muted-foreground">Runtime product identity, encrypted Bedrock credentials, and inference settings.</p></div>
+    <div><h1 className="text-2xl font-semibold">Branding & providers</h1><p className="text-sm text-muted-foreground">Runtime product identity, encrypted AWS Bedrock and Google Vertex AI credentials, and inference settings.</p></div>
     {error && <p className="rounded-md bg-destructive/10 p-3 text-sm text-destructive">{error}</p>}
     {message && <p className="rounded-md bg-green-500/10 p-3 text-sm text-green-700 dark:text-green-400">{message}</p>}
     <div className="grid gap-5 xl:grid-cols-2">
@@ -112,9 +122,30 @@ function Settings() {
             void run(async () => { const result = await managementFetch<{ data: Aws }>("/aws", { method: "PUT", body: JSON.stringify({ revision: aws.revision, defaultRegion: null, accessKeyId: null, secretAccessKey: { operation: "clear" }, sessionToken: { operation: "clear" } }) }); setAws(result.data); setAwsForm({ defaultRegion: "", accessKeyId: "", secretAccessKey: "", sessionToken: "" }); }, "AWS credentials cleared");
           }}><IconTrash />Clear credentials</Button>}</div>
         </form>
-        <div className="space-y-2 rounded-lg border p-4"><Label>Connection test model</Label><div className="flex gap-2"><Select value={testModel} onValueChange={setTestModel}><SelectTrigger className="flex-1"><SelectValue placeholder="Select configured model" /></SelectTrigger><SelectContent>{models.map((model) => <SelectItem key={model.id} value={model.modelId}>{model.name} ({model.modelId})</SelectItem>)}</SelectContent></Select><Button variant="outline" disabled={!testModel || saving} onClick={() => void run(async () => {
+        <div className="space-y-2 rounded-lg border p-4"><Label>Connection test model</Label><div className="flex gap-2"><Select value={testModel} onValueChange={setTestModel}><SelectTrigger className="flex-1"><SelectValue placeholder="Select configured model" /></SelectTrigger><SelectContent>{models.filter((model) => providerOf(model) === "bedrock").map((model) => <SelectItem key={model.id} value={model.modelId}>{model.name} ({model.modelId})</SelectItem>)}</SelectContent></Select><Button variant="outline" disabled={!testModel || saving} onClick={() => void run(async () => {
           const result = await managementFetch<{ success: boolean; message: string }>("/aws/test", { method: "POST", body: JSON.stringify({ modelId: testModel }) }); setMessage(result.message); await load();
         }, "Bedrock connection succeeded")}><IconFlask />Test</Button></div>{aws.lastTestedAt && <p className={`text-xs ${aws.lastTestSucceeded ? "text-green-700 dark:text-green-400" : "text-destructive"}`}>{aws.lastTestMessage} · {new Date(aws.lastTestedAt).toLocaleString()}</p>}</div>
+      </CardContent></Card>
+
+      <Card><CardHeader><CardTitle>Google Vertex AI</CardTitle><CardDescription>Gemini and other Vertex AI models through the OpenAI-compatible endpoint. The API key is encrypted; a blank key field preserves the existing key.</CardDescription></CardHeader><CardContent className="space-y-5">
+        <form className="space-y-4" onSubmit={(event) => { event.preventDefault(); void run(async () => {
+          const result = await managementFetch<{ data: Vertex }>("/vertex", { method: "PUT", body: JSON.stringify({
+            revision: vertex.revision, projectId: vertexForm.projectId.trim() || null, defaultLocation: vertexForm.defaultLocation.trim() || null,
+            apiKey: vertexForm.apiKey ? { operation: "replace", value: vertexForm.apiKey } : { operation: "preserve" },
+          }) });
+          setVertex(result.data); setVertexForm({ projectId: result.data.projectId ?? "", defaultLocation: result.data.defaultLocation ?? "", apiKey: "" });
+        }, "Vertex AI settings saved"); }}>
+          <div><Label>Project ID</Label><Input autoComplete="off" placeholder="my-gcp-project" value={vertexForm.projectId} onChange={(event) => setVertexForm({ ...vertexForm, projectId: event.target.value })} /></div>
+          <div><Label>Default location</Label><Input placeholder="eu" value={vertexForm.defaultLocation} onChange={(event) => setVertexForm({ ...vertexForm, defaultLocation: event.target.value })} /><p className="mt-1 text-xs text-muted-foreground">global, eu, us or a region such as europe-west4. Models can override it.</p></div>
+          <div><Label>API key {vertex.apiKey.configured ? "(configured)" : ""}</Label><div className="flex gap-2"><Input type="password" autoComplete="new-password" placeholder={vertex.apiKey.configured ? "Leave blank to preserve" : "API key bound to a service account"} value={vertexForm.apiKey} onChange={(event) => setVertexForm({ ...vertexForm, apiKey: event.target.value })} />{vertex.apiKey.configured && <Button type="button" variant="outline" onClick={() => {
+            if (!window.confirm("Clear the Vertex AI API key? Vertex AI models will stop working until a key is configured again.")) return;
+            void run(async () => { const result = await managementFetch<{ data: Vertex }>("/vertex", { method: "PUT", body: JSON.stringify({ revision: vertex.revision, apiKey: { operation: "clear" } }) }); setVertex(result.data); setVertexForm({ ...vertexForm, apiKey: "" }); }, "Vertex AI API key cleared");
+          }}>Clear key</Button>}</div><p className="mt-1 text-xs text-muted-foreground">An API key bound to a service account (an authorization key) that holds the Vertex AI User role, restricted to the Vertex AI API (aiplatform.googleapis.com).</p></div>
+          <Button disabled={saving}>Save Vertex AI settings</Button>
+        </form>
+        <div className="space-y-2 rounded-lg border p-4"><Label>Connection test model</Label><div className="flex gap-2"><Select value={vertexTestModel} onValueChange={setVertexTestModel}><SelectTrigger className="flex-1"><SelectValue placeholder="Select configured Vertex AI model" /></SelectTrigger><SelectContent>{models.filter((model) => providerOf(model) === "vertex").map((model) => <SelectItem key={model.id} value={model.modelId}>{model.name} ({model.modelId})</SelectItem>)}</SelectContent></Select><Button variant="outline" disabled={!vertexTestModel || saving} onClick={() => void run(async () => {
+          const result = await managementFetch<{ success: boolean; message: string }>("/vertex/test", { method: "POST", body: JSON.stringify({ modelId: vertexTestModel }) }); setMessage(result.message); await load();
+        }, "Vertex AI connection succeeded")}><IconFlask />Test</Button></div>{vertex.lastTestedAt && <p className={`text-xs ${vertex.lastTestSucceeded ? "text-green-700 dark:text-green-400" : "text-destructive"}`}>{vertex.lastTestMessage} · {new Date(vertex.lastTestedAt).toLocaleString()}</p>}</div>
       </CardContent></Card>
 
       <Card><CardHeader><CardTitle>Inference</CardTitle><CardDescription>Controls for the OpenAI-compatible API and playground.</CardDescription></CardHeader><CardContent className="space-y-5">

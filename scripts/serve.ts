@@ -311,7 +311,9 @@ async function main() {
   const monthlyCreditResetScheduler = startMonthlyCreditResetScheduler();
   const { startReasoningReplayCleanup } = await import("../backend/reasoning-replay-store");
   const reasoningReplayCleanup = startReasoningReplayCleanup();
-  const shutdown = () => { monthlyCreditResetScheduler.stop(); reasoningReplayCleanup.stop(); process.exit(0); };
+  const { startThoughtSignatureCleanup } = await import("../backend/thought-signature-store");
+  const thoughtSignatureCleanup = startThoughtSignatureCleanup();
+  const shutdown = () => { monthlyCreditResetScheduler.stop(); reasoningReplayCleanup.stop(); thoughtSignatureCleanup.stop(); process.exit(0); };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
 

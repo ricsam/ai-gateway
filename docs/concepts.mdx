@@ -12,13 +12,13 @@ AI Gateway separates inference credentials from administrative credentials and k
     The proxy hashes the bearer token and loads its owner, expiry, enabled state, and scopes. Inference keys begin with `aig_`.
   </Step>
   <Step title="Authorize and select a model">
-    The endpoint checks its required scope and resolves the requested ID against the enabled Bedrock model catalog.
+    The endpoint checks its required scope and resolves the requested ID against the enabled model catalog, whose models are served by AWS Bedrock or Google Vertex AI.
   </Step>
   <Step title="Check credits">
     The user must have a positive balance before an inference request is sent upstream.
   </Step>
-  <Step title="Call Bedrock">
-    The proxy loads encrypted static AWS credentials, chooses the model's region override or the default region, and translates the request when necessary.
+  <Step title="Call the provider">
+    For a Bedrock model, the proxy loads encrypted static AWS credentials, chooses the model's region override or the default region, and translates the request when necessary. For a [Vertex AI](/docs/administration/vertex-ai) model, it uses the encrypted Vertex AI API key and the model's location override or the default location.
   </Step>
   <Step title="Settle usage">
     Input, output, cache-read, and cache-write usage is priced from the model configuration and recorded in the append-only credit ledger.
@@ -44,8 +44,8 @@ The database stores application configuration, encrypted provider secrets, users
 - `BETTER_AUTH_SECRET`
 - `SETTINGS_ENCRYPTION_KEY`
 
-AWS and identity-provider secrets are encrypted with `SETTINGS_ENCRYPTION_KEY`. Back up that key together with the database.
+AWS, Vertex AI and identity-provider secrets are encrypted with `SETTINGS_ENCRYPTION_KEY`. Back up that key together with the database.
 
 ## Health behavior
 
-`GET /healthz` reports process health. `GET /readyz` verifies database connectivity. Both can succeed before AWS is configured; inference then returns `provider_not_configured` until an administrator saves valid Bedrock credentials.
+`GET /healthz` reports process health. `GET /readyz` verifies database connectivity. Both can succeed before AWS or Vertex AI is configured; inference then returns `provider_not_configured` until an administrator saves valid credentials for the model's provider.

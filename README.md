@@ -1,6 +1,6 @@
 # AI Gateway
 
-A self-hosted AI gateway for AWS Bedrock with an OpenAI-compatible inference API and database-backed administrative control plane. Administrators manage local users, groups, models/pricing, branding, login integrations, AWS credentials, credits, management keys, and audit history at runtime.
+A self-hosted AI gateway for AWS Bedrock and Google Vertex AI with an OpenAI-compatible inference API and database-backed administrative control plane. Administrators manage local users, groups, models/pricing, branding, login integrations, AWS and Vertex AI credentials, credits, management keys, and audit history at runtime.
 
 ## First boot
 
@@ -26,7 +26,7 @@ curl https://gateway.example.com/management/v1/users \
   -H 'Authorization: Bearer aigm_...'
 ```
 
-Core resources include users and passwords, groups/memberships and bulk user controls, models, model aliases and apps, auth providers, branding/assets, inference settings, AWS settings/tests, usage reporting, management keys, and audit events. Configuration updates use revisions. Secret writes use `{ "operation": "preserve" }`, `{ "operation": "replace", "value": "..." }`, or `{ "operation": "clear" }`; plaintext secrets are never returned.
+Core resources include users and passwords, groups/memberships and bulk user controls, models, model aliases and apps, auth providers, branding/assets, inference settings, AWS and Vertex AI settings/tests, usage reporting, management keys, and audit events. Configuration updates use revisions. Secret writes use `{ "operation": "preserve" }`, `{ "operation": "replace", "value": "..." }`, or `{ "operation": "clear" }`; plaintext secrets are never returned.
 
 The analytics dashboards and `GET /management/v1/analytics/throughput` report the values a Bedrock quota increase request asks for: steady-state and peak tokens and requests per minute, and average input and output tokens per request, overall and per upstream model. Tokens follow Bedrock's quota accounting (input, cache writes and output; no cache reads or output burndown). See [Throughput and Bedrock quotas](docs/administration/models-and-aws.mdx#throughput-and-bedrock-quotas).
 
@@ -43,7 +43,7 @@ kubectl -n ai-gateway exec -it deploy/ai-gateway-ai-gateway -- aigctl users crea
 kubectl -n ai-gateway exec deploy/ai-gateway-ai-gateway -- aigctl management-keys create --name ci --scope 'users.*' --expires 90d
 ```
 
-Commands cover first-boot setup, users and passwords, inference and management keys, groups, credits, models, model aliases and apps, settings, branding, AWS credentials, login providers, audit history, usage and analytics, plus `aigctl api` for raw requests. Passwords and secrets are read from a hidden prompt or standard input, never from arguments, which `kubectl exec` records in the Kubernetes audit log. Because pod access already exposes the database credentials, treat `pods/exec` on the gateway as full administrative access. With `--server https://gateway.example.com` and `AI_GATEWAY_MANAGEMENT_KEY`, the same commands use a gateway's management API from anywhere. See [Management CLI](docs/administration/cli.mdx).
+Commands cover first-boot setup, users and passwords, inference and management keys, groups, credits, models, model aliases and apps, settings, branding, AWS and Vertex AI credentials, login providers, audit history, usage and analytics, plus `aigctl api` for raw requests. Passwords and secrets are read from a hidden prompt or standard input, never from arguments, which `kubectl exec` records in the Kubernetes audit log. Because pod access already exposes the database credentials, treat `pods/exec` on the gateway as full administrative access. With `--server https://gateway.example.com` and `AI_GATEWAY_MANAGEMENT_KEY`, the same commands use a gateway's management API from anywhere. See [Management CLI](docs/administration/cli.mdx).
 
 ## Inference API
 
@@ -59,21 +59,21 @@ Commands cover first-boot setup, users and passwords, inference and management k
 | `POST` | `/api/gateway/bedrock/converse` | `ai.invoke` |
 | `POST` | `/api/gateway/bedrock/converse-stream` | `ai.invoke` |
 
-The four native compatibility endpoints retain Bedrock request/response shapes, managed prompt caching, raw NDJSON/binary streaming, cancellation, and metered settlement. Send a stable `X-Request-ID` when a client may retry a completed request; settlement receipts make the same request ID exactly-once. The OpenAI endpoint accepts the same header.
+`/v1/chat/completions` serves Bedrock models and Google Vertex AI models (such as Gemini 4 Neon on the EU endpoint), which use Vertex AI's OpenAI-compatible endpoint with an API key bound to a service account; the gateway keeps Gemini's tool-call thought signatures for clients that drop them. See [Google Vertex AI](docs/administration/vertex-ai.mdx). The four native compatibility endpoints serve Bedrock models only and retain Bedrock request/response shapes, managed prompt caching, raw NDJSON/binary streaming, cancellation, and metered settlement. Send a stable `X-Request-ID` when a client may retry a completed request; settlement receipts make the same request ID exactly-once. The OpenAI endpoint accepts the same header.
 
-The OpenAI endpoint accepts images as base64 data URLs or public `http(s)` URLs (downloaded under an SSRF-restricted policy that administrators can turn off in Admin → Brand & AWS → Inference), including images inside tool results. `reasoning_effort` (`none` through `max`) maps to Claude adaptive thinking with `output_config.effort`, Claude thinking budgets, Nova 2 `reasoningConfig`, or gpt-oss `reasoning_effort` according to each model's reasoning control, and models can define a default effort. See [Chat Completions](docs/chat-completions.mdx).
+The OpenAI endpoint accepts images as base64 data URLs or public `http(s)` URLs (downloaded under an SSRF-restricted policy that administrators can turn off in Admin → Branding & providers → Inference), including images inside tool results. `reasoning_effort` (`none` through `max`) maps to Claude adaptive thinking with `output_config.effort`, Claude thinking budgets, Nova 2 `reasoningConfig`, gpt-oss `reasoning_effort`, or the Gemini thinking level on Vertex AI according to each model's reasoning control, and models can define a default effort. See [Chat Completions](docs/chat-completions.mdx).
 
 When the upstream model provider cannot be reached (a refused, reset or timed-out connection), inference endpoints return `503` with code `service_unavailable` and a message that names no upstream address; the gateway log has the details under the request ID. An OpenAI-format stream that the upstream breaks off before the model finished ends with an `error` event instead of `data: [DONE]`, and usage the upstream reported before that is still charged. See [When the upstream breaks off a stream](docs/chat-completions.mdx#when-the-upstream-breaks-off-a-stream).
 
 `/v1/models` lists, besides OpenAI's fields, each ID's display `name`, its model's `context_window` (`null` when none is configured), `max_output_tokens`, and `pricing` (USD per million tokens for input, output, and optional cache reads and writes), the `efforts` a request may send as `reasoning_effort`, the `default_effort` a request without one runs at (`null` when none is configured), and, for a pinned alias and its app tiers, the `effort` they always run at. An alias and its app tiers list their upstream model's context window, output limit, and pricing. Clients can use them to offer each model under its name with its effort choices, size requests to the model, and estimate costs from the gateway's configured rates. See [Listing models](docs/chat-completions.mdx#listing-models).
 
-OpenAI-format clients cannot send Claude's thinking signatures back, so the gateway stores the reasoning blocks of each Claude thinking response (per user and upstream model, for 7 days after last use) and puts them back, unmodified and in place, into the matching assistant turns of later requests. Claude then continues from its earlier reasoning in tool loops instead of repeating it. Reasoning is only replayed while the conversation before it is unchanged, never fails a request (Bedrock rejections are retried once without it), and can be turned off in Admin → Brand & AWS → Inference, which also deletes what is stored. See [Reasoning across turns](docs/chat-completions.mdx#reasoning-across-turns). Migration `0007_reasoning_replay` adds the `reasoning_replay_entries` table and the setting.
+OpenAI-format clients cannot send Claude's thinking signatures back, so the gateway stores the reasoning blocks of each Claude thinking response (per user and upstream model, for 7 days after last use) and puts them back, unmodified and in place, into the matching assistant turns of later requests. Claude then continues from its earlier reasoning in tool loops instead of repeating it. Reasoning is only replayed while the conversation before it is unchanged, never fails a request (Bedrock rejections are retried once without it), and can be turned off in Admin → Branding & providers → Inference, which also deletes what is stored. See [Reasoning across turns](docs/chat-completions.mdx#reasoning-across-turns). Migration `0007_reasoning_replay` adds the `reasoning_replay_entries` table and the setting.
 
-Inference keys begin with `aig_`, are shown once, and are stored as SHA-256 digests. The app remains healthy and ready before AWS is configured; inference then returns `provider_not_configured`. Configure encrypted static AWS credentials and a default region in Admin → Brand & AWS. Per-model region overrides remain supported.
+Inference keys begin with `aig_`, are shown once, and are stored as SHA-256 digests. The app remains healthy and ready before AWS or Vertex AI is configured; inference for that provider's models then returns `provider_not_configured`. Configure encrypted static AWS credentials and a default region, and a Vertex AI project, default location and API key, in Admin → Branding & providers (or `aigctl aws` and `aigctl vertex`). Per-model region and location overrides remain supported.
 
 ## Model aliases and apps
 
-1. Configure the real Bedrock model, reasoning control, pricing and output limit in **Admin → Models**.
+1. Configure the real Bedrock or Vertex AI model, reasoning control, pricing and output limit in **Admin → Models**.
 2. In **Admin → Model aliases**, create a public ID such as `claude-opus-max-thinking`, choose its upstream model, and choose **Reasoning configured by**: **Alias (pinned)** or **Client (OpenAI options)**.
 3. In **Admin → Apps**, create `chat-app` and map its `max` tier to that alias. Apps start with min/low/medium/high/max tiers; add, remove or rename tiers as needed.
 4. Clients send `"model": "chat-app-max"`. For client-configured aliases, they can also send the supported OpenAI Chat Completions option `reasoning_effort` (for example `none`, `low`, `medium`, or `high`). Remapping the tier changes its target without changing that public ID.
@@ -155,7 +155,7 @@ DATABASE_URL=postgres://... bun run admin:recover -- username 'new-strong-passwo
 
 Both promote/enable the user, replace or create its credential account, revoke sessions, and require another password change after login. Neither reopens first-boot setup.
 
-Rotate AWS keys by saving replacement credentials in Admin → Brand & AWS, testing a configured model, then revoking the former key in AWS. Clearing credentials makes enabled models unavailable. Secret values and sensitive test errors are excluded from API responses and audit metadata.
+Rotate AWS keys by saving replacement credentials in Admin → Branding & providers, testing a configured model, then revoking the former key in AWS. Clearing credentials makes enabled models unavailable. Secret values and sensitive test errors are excluded from API responses and audit metadata.
 
 ## Development checks
 

@@ -504,6 +504,39 @@ describe("model catalog commands", () => {
     expect(client.mutations()[0]!.json).toEqual({ cacheReadPricePerMTok: null, contextWindow: 200000 });
   });
 
+  test("models create and update take --provider vertex with a Vertex AI location", async () => {
+    const gemini = model({ id: "m-gemini", modelId: "gemini-4-neon", name: "Gemini 4 Neon", provider: "vertex", region: "eu" });
+    const client = new FakeClient({
+      "GET /models": () => ({ body: { data: [model(), gemini] } }),
+      "POST /models": (request) => ({ status: 201, body: { data: model({ ...(request.json as Partial<Model>), id: "m-new" }) } }),
+      "PATCH /models/m-gemini": (request) => ({ body: { data: { ...gemini, ...(request.json as Partial<Model>) } } }),
+    });
+    const created = await run(["models", "create", "--provider", "vertex", "--model-id", "gemini-4-neon", "--name", "Gemini 4 Neon",
+      "--input-price", "3.3", "--output-price", "16.5", "--cache-read-price", "0.165", "--region", "eu", "--context-window", "1048576"], client);
+    expect(created.code).toBe(0);
+    expect(created.out).toContain("Test it with 'aigctl vertex test gemini-4-neon'.");
+    expect(client.mutations()[0]!.json).toEqual({
+      provider: "vertex", modelId: "gemini-4-neon", name: "Gemini 4 Neon", inputPricePerMTok: 3.3, outputPricePerMTok: 16.5,
+      cacheReadPricePerMTok: 0.165, contextWindow: 1048576, region: "eu",
+    });
+    // The model's own provider decides how --region is checked.
+    expect((await run(["models", "update", "Gemini 4 Neon", "--region", "europe-west4"], client)).code).toBe(0);
+    expect(client.mutations()[1]!.json).toEqual({ region: "europe-west4" });
+    const awsRegion = await run(["models", "update", "Claude Opus 4.6", "--region", "eu"], client);
+    expect(awsRegion.code).toBe(2);
+    expect(awsRegion.err).toContain("--region must be an AWS region");
+    const badLocation = await run(["models", "create", "--provider", "vertex", "--model-id", "gemini-4-neon", "--input-price", "1", "--output-price", "1", "--region", "mars"], client);
+    expect(badLocation.code).toBe(2);
+    expect(badLocation.err).toContain("--region must be a Vertex AI location");
+    const badProvider = await run(["models", "create", "--provider", "azure", "--model-id", "x", "--input-price", "1", "--output-price", "1"], client);
+    expect(badProvider.code).toBe(2);
+    expect(badProvider.err).toContain("--provider must be one of bedrock, vertex");
+    expect(client.mutations()).toHaveLength(2);
+    const shown = await run(["models", "get", "gemini-4-neon"], new FakeClient({ "GET /models": () => ({ body: { data: [gemini] } }), "GET /model-aliases": () => ({ body: { data: [] } }) }));
+    expect(shown.out).toContain("Google Vertex AI");
+    expect(shown.out).toMatch(/Location:\s+eu/);
+  });
+
   test("aliases create resolves the upstream model to its ID", async () => {
     const client = new FakeClient({ ...catalogRoutes(), "POST /model-aliases": (request) => ({ status: 201, body: { data: alias({ ...(request.json as Partial<Alias>), id: "new" }) } }) });
     const result = await run(["aliases", "create", "opus", "--upstream", "us.anthropic.claude-opus-4-6-v1", "--reasoning", "client", "--description", "Opus"], client);
@@ -583,6 +616,78 @@ describe("model catalog commands", () => {
     const result = await run(["aws", "test"], noRead);
     expect(result.code).toBe(2);
     expect(result.err).toContain("finding a configured model needs a key with models.read");
+  });
+
+  test("aws test skips Vertex AI models", async () => {
+    const client = new FakeClient({
+      "GET /models": () => ({ body: { data: [model({ id: "m-gemini", modelId: "gemini-4-neon", provider: "vertex" }), model({ enabled: true })] } }),
+      "POST /aws/test": () => ({ body: { success: true, message: "Connection succeeded" } }),
+    });
+    expect((await run(["aws", "test"], client)).out).toBe("Connection succeeded (us.anthropic.claude-opus-4-6-v1).\n");
+  });
+
+  const vertex = (overrides: Record<string, unknown> = {}) => ({ revision: 4, projectId: "my-project", defaultLocation: "eu", apiKey: { configured: true }, lastTestedAt: null, lastTestSucceeded: null, lastTestMessage: null, ...overrides });
+
+  test("vertex get shows the configuration without the key", async () => {
+    const client = new FakeClient({ "GET /vertex": () => ({ body: { data: vertex() } }) });
+    const result = await run(["vertex", "get"], client);
+    expect(result.code).toBe(0);
+    expect(result.out).toMatch(/Project ID:\s+my-project/);
+    expect(result.out).toMatch(/Default location:\s+eu/);
+    expect(result.out).toMatch(/API key:\s+configured/);
+  });
+
+  test("vertex set stores the project, location and an API key from standard input", async () => {
+    const client = new FakeClient({ "GET /vertex": () => ({ body: { data: vertex() } }), "PUT /vertex": () => ({ body: { data: vertex() } }) });
+    const result = await run(["vertex", "set", "--project", "my-project", "--location", "EU", "--stdin"], client, { stdin: "AQ.the-key\n" });
+    expect(result.code).toBe(0);
+    expect(client.mutations()[0]!.json).toEqual({ revision: 4, projectId: "my-project", defaultLocation: "eu", apiKey: { operation: "replace", value: "AQ.the-key" } });
+    expect(result.out).toContain("Test it with 'aigctl vertex test'.");
+    const location = await run(["vertex", "set", "--location", "europe-west4"], client);
+    expect(location.code).toBe(0);
+    expect(client.mutations()[1]!.json).toEqual({ revision: 4, defaultLocation: "europe-west4", apiKey: { operation: "preserve" } });
+  });
+
+  test("vertex set asks for the API key without echo and never takes it as an argument", async () => {
+    const client = new FakeClient({ "GET /vertex": () => ({ body: { data: vertex({ apiKey: { configured: false } }) } }), "PUT /vertex": () => ({ body: { data: vertex() } }) });
+    const prompted = await run(["vertex", "set", "--api-key"], client, { interactive: true, answers: ["AQ.typed"] });
+    expect(prompted.code).toBe(0);
+    expect(prompted.prompts).toEqual([{ question: "Vertex AI API key: ", hidden: true }]);
+    expect(client.mutations()[0]!.json).toEqual({ revision: 4, apiKey: { operation: "replace", value: "AQ.typed" } });
+    const noTerminal = await run(["vertex", "set", "--api-key"], client);
+    expect(noTerminal.code).toBe(2);
+    expect(noTerminal.err).toContain("pass --stdin and pipe it in");
+    const asArgument = await run(["vertex", "set", "--api-key", "AQ.secret"], client);
+    expect(asArgument.code).toBe(2);
+    const nothing = await run(["vertex", "set"], client);
+    expect(nothing.code).toBe(2);
+    expect(nothing.err).toContain("Nothing to change");
+    const badLocation = await run(["vertex", "set", "--location", "eu-west-1"], client);
+    expect(badLocation.code).toBe(2);
+    expect(badLocation.err).toContain("--location must be a Vertex AI location");
+    const badProject = await run(["vertex", "set", "--project", "My Project"], client);
+    expect(badProject.code).toBe(2);
+    expect(client.mutations()).toHaveLength(1);
+  });
+
+  test("vertex clear-key clears only the API key", async () => {
+    const client = new FakeClient({ "GET /vertex": () => ({ body: { data: vertex() } }), "PUT /vertex": () => ({ body: { data: vertex({ apiKey: { configured: false } }) } }) });
+    const result = await run(["vertex", "clear-key", "--yes"], client);
+    expect(result.code).toBe(0);
+    expect(client.mutations()[0]!.json).toEqual({ revision: 4, apiKey: { operation: "clear" } });
+  });
+
+  test("vertex test uses a configured Vertex AI model's ID and location, or a raw model ID", async () => {
+    const client = new FakeClient({
+      "GET /models": () => ({ body: { data: [model(), model({ id: "m-gemini", modelId: "gemini-4-neon", name: "Gemini 4 Neon", provider: "vertex", region: "eu" })] } }),
+      "POST /vertex/test": () => ({ body: { success: true, message: "Vertex AI connection succeeded" } }),
+    });
+    expect((await run(["vertex", "test"], client)).out).toBe("Vertex AI connection succeeded (gemini-4-neon in eu).\n");
+    expect((await run(["vertex", "test", "gemini-3-pro", "--location", "global"], client)).out).toBe("Vertex AI connection succeeded (gemini-3-pro in global).\n");
+    expect(client.mutations().map((request) => request.json)).toEqual([{ modelId: "gemini-4-neon", location: "eu" }, { modelId: "gemini-3-pro", location: "global" }]);
+    const none = await run(["vertex", "test"], new FakeClient({ "GET /models": () => ({ body: { data: [model()] } }) }));
+    expect(none.code).toBe(2);
+    expect(none.err).toContain("No enabled Vertex AI model is configured");
   });
 });
 

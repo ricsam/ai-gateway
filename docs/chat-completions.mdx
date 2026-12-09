@@ -5,6 +5,8 @@ description: "Use messages, streaming, image inputs, reasoning effort, and reque
 
 Send OpenAI-compatible requests to `POST /v1/chat/completions`. The key requires `ai.invoke`.
 
+This endpoint serves every enabled model: Amazon Bedrock models through Bedrock Converse, and [Google Vertex AI](/docs/administration/vertex-ai) models, such as Gemini, through Vertex AI's OpenAI-compatible endpoint. Requests and responses have the same shape for both; the sections below describe Bedrock specifics, and the Vertex AI page describes what differs there, such as [Gemini thought signatures](/docs/administration/vertex-ai#gemini-thought-signatures). The native `/api/gateway/bedrock/*` endpoints serve Bedrock models only and reject Vertex AI models with `model_not_available`.
+
 ## Messages
 
 Supported roles are `system`, `developer`, `user`, `assistant`, and `tool`. System and developer messages become Bedrock system blocks. Consecutive user or assistant messages are consolidated because Bedrock Converse expects alternating roles. Message content may be a string or an array of OpenAI content parts: text parts for every role, image parts for `user` and `tool` messages, and refusal parts for `assistant` messages.
@@ -241,7 +243,7 @@ The gateway downloads `http(s)` image URLs before calling Bedrock. To protect in
 - time out after 10 seconds and stop at 3.75 MB;
 - accept only responses whose bytes are PNG, JPEG, GIF, or WebP, regardless of the declared content type.
 
-A request may reference up to 20 distinct image URLs. Download failures return `400` with code `invalid_image_url` and the offending `param`. Administrators can turn downloads off in **Admin → Brand & AWS → Inference**; requests with image URLs then fail with `remote_image_urls_disabled`, and clients must send data URLs instead.
+A request may reference up to 20 distinct image URLs. Download failures return `400` with code `invalid_image_url` and the offending `param`. Administrators can turn downloads off in **Admin → Branding & providers → Inference**; requests with image URLs then fail with `remote_image_urls_disabled`, and clients must send data URLs instead.
 
 ### Images in tool results
 

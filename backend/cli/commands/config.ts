@@ -2,7 +2,7 @@ import { inspectImage } from "../../branding-assets";
 import { call, type ManagementClient } from "../client";
 import { ApiError, CliError, UsageError } from "../errors";
 import type { Command, CommandGroup } from "../framework";
-import { confirm, optionalBoolean, parseRegion, readPipedSecret, stringOption, YES_OPTION } from "../inputs";
+import { confirm, optionalBoolean, parseRegion, parseVertexLocation, readPipedSecret, stringOption, YES_OPTION } from "../inputs";
 import { formatTime, printJson, renderDetails } from "../output";
 import { listModels, type Model } from "../resources";
 import { report, requiredOption } from "./common";
@@ -199,14 +199,14 @@ function region(value: string, flag?: string): string {
   return parseRegion(flag, value);
 }
 
-/** Configured models for aws test, or null when the key lacks models.read (raw Bedrock IDs still work). */
+/** Configured models for aws test and vertex test, or null when the key lacks models.read (raw model IDs still work). */
 async function configuredModels(client: ManagementClient): Promise<Model[] | null> {
   try { return await listModels(client); } catch (error) { if (error instanceof ApiError && error.status === 403) return null; throw error; }
 }
 
 /**
- * The configured model with this ID, Bedrock model ID or unique name. Undefined
- * when nothing matches, so the reference is tested as a Bedrock model ID; a name
+ * The configured model with this ID, provider model ID or unique name. Undefined
+ * when nothing matches, so the reference is tested as a raw model ID; a name
  * that several models share is an error rather than a guess.
  */
 function findConfigured(models: readonly Model[], reference: string): Model | undefined {
@@ -309,8 +309,8 @@ Replaces any previous key and session token. Test it with 'aigctl aws test'.`,
       name: "test",
       summary: "Send a short Converse request to Bedrock with the stored credentials",
       usage: "[model]",
-      details: `<model> is a configured model (ID, Bedrock model ID or name), whose region is used, or any Bedrock model ID.
-Without it, tests the first enabled configured model. The request costs a few tokens.`,
+      details: `<model> is a configured Bedrock model (ID, Bedrock model ID or name), whose region is used, or any Bedrock model ID.
+Without it, tests the first enabled Bedrock model. The request costs a few tokens.`,
       options: { region: { type: "string", value: "<region>", description: "Test this region instead of the model's or the default" } },
       examples: ["aigctl aws test", "aigctl aws test 'Claude Opus 4.6'", "aigctl aws test anthropic.claude-sonnet-4-5-20250929-v1:0 --region us-east-1"],
       async run(context) {
@@ -320,12 +320,145 @@ Without it, tests the first enabled configured model. The request costs a few to
         let modelRegion = regionOption === undefined ? undefined : region(regionOption, "region");
         const models = await configuredModels(client);
         if (!reference && models === null) throw new UsageError("Pass a Bedrock model ID: finding a configured model needs a key with models.read", context.commandName);
-        const configured = reference ? findConfigured(models ?? [], reference) : models!.find((candidate) => candidate.enabled);
-        if (!reference && !configured) throw new UsageError("No enabled model is configured: pass a Bedrock model ID", context.commandName);
+        const bedrockModels = (models ?? []).filter((candidate) => candidate.provider !== "vertex");
+        const configured = reference ? findConfigured(bedrockModels, reference) : bedrockModels.find((candidate) => candidate.enabled);
+        if (!reference && !configured) throw new UsageError("No enabled Bedrock model is configured: pass a Bedrock model ID", context.commandName);
         const modelId = configured?.modelId ?? reference!;
         modelRegion ??= configured?.region || undefined;
         const result = await call<{ success: boolean; message: string }>(client, "POST", "/aws/test", { json: { modelId, region: modelRegion } });
         report(context, `${result.message} (${modelId}${modelRegion ? ` in ${modelRegion}` : ""}).`, { ...result, modelId, region: modelRegion ?? null });
+      },
+    },
+  ],
+};
+
+interface VertexConfiguration {
+  revision: number; projectId: string | null; defaultLocation: string | null; apiKey: { configured: boolean };
+  lastTestedAt?: string | null; lastTestSucceeded?: boolean | null; lastTestMessage?: string | null;
+}
+
+async function getVertex(client: ManagementClient): Promise<VertexConfiguration> {
+  return (await call<{ data: VertexConfiguration }>(client, "GET", "/vertex")).data;
+}
+
+function vertexDetails(vertex: VertexConfiguration): string {
+  const test = vertex.lastTestedAt
+    ? `${vertex.lastTestSucceeded ? "succeeded" : "failed"} at ${formatTime(vertex.lastTestedAt)}${vertex.lastTestMessage ? `: ${vertex.lastTestMessage}` : ""}`
+    : "never";
+  return renderDetails([
+    ["Project ID", vertex.projectId],
+    ["Default location", vertex.defaultLocation],
+    ["API key", vertex.apiKey.configured ? "configured" : "not set"],
+    ["Last test", test],
+    ["Revision", vertex.revision],
+  ]);
+}
+
+const GCP_PROJECT_ID = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
+
+function projectId(context: { commandName: string }, value: string): string {
+  const text = value.trim();
+  if (!GCP_PROJECT_ID.test(text)) throw new UsageError("--project must be a Google Cloud project ID: 6-30 lowercase letters, digits and hyphens, such as my-project-123", context.commandName);
+  return text;
+}
+
+export const vertexGroup: CommandGroup = {
+  name: "vertex",
+  summary: "Google Vertex AI project, default location and API key",
+  details: `Vertex AI models (provider vertex) use the Vertex AI OpenAI-compatible endpoint with an API key bound to a
+service account that holds the Vertex AI User role, restricted to aiplatform.googleapis.com.
+The API key is encrypted with SETTINGS_ENCRYPTION_KEY and never shown again.`,
+  commands: [
+    {
+      name: "get",
+      summary: "Show the Vertex AI configuration (API key redacted)",
+      async run(context) {
+        const vertex = await getVertex(await context.client());
+        if (context.output === "json") printJson(context.io, vertex);
+        else context.io.out(vertexDetails(vertex));
+      },
+    },
+    {
+      name: "set",
+      summary: "Set the project, default location or API key",
+      details: `With --api-key, aigctl asks for the API key (use kubectl exec -it); with --stdin it reads the key from the first
+line of standard input. API keys are never accepted as arguments. Options left out keep their values.
+Locations: global, eu or us (multi-regions with data residency), or a region such as europe-west4.
+Test it with 'aigctl vertex test'.`,
+      options: {
+        project: { type: "string", value: "<id>", description: "Google Cloud project ID" },
+        location: { type: "string", value: "<location>", description: "Default location: global, eu, us or a region such as europe-west4" },
+        "api-key": { type: "boolean", description: "Ask for the API key and store it" },
+        stdin: { type: "boolean", description: "Read the API key from standard input and store it" },
+      },
+      examples: [
+        "kubectl exec -it deploy/ai-gateway-ai-gateway -- aigctl vertex set --project my-project --location eu --api-key",
+        "printf '%s\\n' \"$VERTEX_API_KEY\" | kubectl exec -i deploy/ai-gateway-ai-gateway -- aigctl vertex set --project my-project --location eu --stdin",
+        "aigctl vertex set --location global",
+      ],
+      async run(context) {
+        const projectOption = stringOption(context.options.project);
+        const project = projectOption === undefined ? undefined : projectId(context, projectOption);
+        const locationOption = stringOption(context.options.location);
+        const defaultLocation = locationOption === undefined ? undefined : parseVertexLocation("location", locationOption);
+        let apiKey: string | undefined;
+        if (context.options.stdin === true) {
+          apiKey = (await readPipedSecret(context, "stdin")).split(/\r?\n/)[0]?.trim() ?? "";
+          if (!apiKey) throw new CliError("Standard input did not contain an API key");
+        } else if (context.options["api-key"] === true) {
+          if (!context.io.interactive) throw new UsageError("Standard input is not a terminal, so aigctl cannot ask for the API key: pass --stdin and pipe it in", context.commandName);
+          apiKey = (await context.io.prompt("Vertex AI API key: ", { hidden: true })).trim();
+          if (!apiKey) throw new CliError("No API key given");
+        }
+        if (project === undefined && defaultLocation === undefined && apiKey === undefined) {
+          throw new UsageError("Nothing to change: pass --project, --location, --api-key or --stdin", context.commandName);
+        }
+        const client = await context.client();
+        const current = await getVertex(client);
+        await call(client, "PUT", "/vertex", { json: {
+          revision: current.revision, projectId: project, defaultLocation,
+          apiKey: apiKey === undefined ? { operation: "preserve" } : { operation: "replace", value: apiKey },
+        } });
+        const vertex = await getVertex(client);
+        const missing = [!vertex.projectId && "a project ID (--project)", !vertex.defaultLocation && "a default location (--location)", !vertex.apiKey.configured && "an API key (--api-key)"].filter(Boolean);
+        const next = missing.length ? ` Still missing: ${missing.join(", ")}.` : " Test it with 'aigctl vertex test'.";
+        report(context, `Updated the Vertex AI configuration${vertex.projectId ? ` (project ${vertex.projectId}${vertex.defaultLocation ? `, location ${vertex.defaultLocation}` : ""})` : ""}.${next}`, vertex);
+      },
+    },
+    {
+      name: "clear-key",
+      summary: "Remove the stored Vertex AI API key",
+      options: { ...YES_OPTION },
+      async run(context) {
+        await confirm(context, "Clear the Vertex AI API key", "Vertex AI models stop working until a key is configured again.");
+        const client = await context.client();
+        const current = await getVertex(client);
+        await call(client, "PUT", "/vertex", { json: { revision: current.revision, apiKey: { operation: "clear" } } });
+        report(context, "Cleared the Vertex AI API key.", await getVertex(client));
+      },
+    },
+    {
+      name: "test",
+      summary: "Send a short chat completion to Vertex AI with the stored API key",
+      usage: "[model]",
+      details: `<model> is a configured Vertex AI model (ID, Vertex AI model ID or name), whose location is used, or any Vertex AI
+model ID such as gemini-4-neon. Without it, tests the first enabled Vertex AI model. The request costs a few tokens.`,
+      options: { location: { type: "string", value: "<location>", description: "Test this location instead of the model's or the default" } },
+      examples: ["aigctl vertex test", "aigctl vertex test gemini-4-neon --location eu"],
+      async run(context) {
+        const client = await context.client();
+        const reference = context.args[0]?.trim();
+        const locationOption = stringOption(context.options.location);
+        let location = locationOption === undefined ? undefined : parseVertexLocation("location", locationOption);
+        const models = await configuredModels(client);
+        if (!reference && models === null) throw new UsageError("Pass a Vertex AI model ID: finding a configured model needs a key with models.read", context.commandName);
+        const vertexModels = (models ?? []).filter((candidate) => candidate.provider === "vertex");
+        const configured = reference ? findConfigured(vertexModels, reference) : vertexModels.find((candidate) => candidate.enabled);
+        if (!reference && !configured) throw new UsageError("No enabled Vertex AI model is configured: pass a Vertex AI model ID", context.commandName);
+        const modelId = configured?.modelId ?? reference!;
+        location ??= configured?.region || undefined;
+        const result = await call<{ success: boolean; message: string }>(client, "POST", "/vertex/test", { json: { modelId, location } });
+        report(context, `${result.message} (${modelId}${location ? ` in ${location}` : ""}).`, { ...result, modelId, location: location ?? null });
       },
     },
   ],

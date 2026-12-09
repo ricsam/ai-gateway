@@ -15,7 +15,7 @@ https://gateway.example.com/v1
 
 Usage integrations can call `GET /v1/usage` for a compact current-UTC-month summary or `GET /user/daily/activity` for LiteLLM-compatible daily reporting.
 
-The native Bedrock compatibility endpoints are rooted at:
+Chat Completions serves Bedrock and [Google Vertex AI](/docs/administration/vertex-ai) models. The native Bedrock compatibility endpoints serve Bedrock models only (`model_not_available` for Vertex AI models) and are rooted at:
 
 ```text
 https://gateway.example.com/api/gateway/bedrock

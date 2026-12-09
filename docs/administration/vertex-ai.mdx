@@ -1,0 +1,134 @@
+---
+title: "Google Vertex AI"
+description: "Serve Gemini and other Vertex AI models, such as Gemini 4 Neon on the EU endpoint, through the gateway's Chat Completions API."
+---
+
+Besides Amazon Bedrock, the gateway serves models on Google Vertex AI. It calls Vertex AI's [OpenAI-compatible Chat Completions endpoint](https://cloud.google.com/vertex-ai/generative-ai/docs/migrate/openai/overview) with an API key, so any Vertex AI model that endpoint offers can be added, Gemini models in particular. Vertex AI models are served by [`/v1/chat/completions`](/docs/chat-completions) and listed by `/v1/models` like Bedrock models, with the same credits, aliases, apps and usage reporting. The native `/api/gateway/bedrock/*` endpoints serve Bedrock models only and reject Vertex AI models with `model_not_available`.
+
+## Create an API key for Vertex AI
+
+The gateway authenticates with an API key bound to a service account, which Google calls an *authorization key*. Requests made with it run as the service account, so its IAM roles decide what the key may do. Restrict the key to the Vertex AI API.
+
+<Steps>
+  <Step title="Create a service account and grant it Vertex AI User">
+    In the Google Cloud project that will be billed, enable the Vertex AI API, create a service account, and grant it `roles/aiplatform.user`:
+
+    ```bash
+    gcloud services enable aiplatform.googleapis.com --project PROJECT_ID
+    gcloud iam service-accounts create ai-gateway --project PROJECT_ID --display-name "AI Gateway"
+    gcloud projects add-iam-policy-binding PROJECT_ID \
+      --member serviceAccount:ai-gateway@PROJECT_ID.iam.gserviceaccount.com --role roles/aiplatform.user
+    ```
+  </Step>
+  <Step title="Allow API keys bound to service accounts for Vertex AI">
+    Many organizations enforce the managed organization policy constraint `iam.managed.disableServiceAccountApiKeyCreation` (**Block service account API key bindings**). Its default `allowedServices` lists only `generativelanguage.googleapis.com` (the Gemini Developer API), so creating a Vertex AI key fails until an organization policy administrator adds `aiplatform.googleapis.com` for the project:
+
+    ```yaml spec.yaml
+    name: projects/PROJECT_ID/policies/iam.managed.disableServiceAccountApiKeyCreation
+    spec:
+      rules:
+      - enforce: true
+        parameters:
+          allowedServices:
+          - generativelanguage.googleapis.com
+          - aiplatform.googleapis.com
+    ```
+
+    ```bash
+    gcloud org-policies set-policy spec.yaml --update-mask spec
+    ```
+
+    In the console, this is **IAM & Admin → Organization policies → Block service account API key bindings**. Keep the constraint enforced and add only the services you need.
+  </Step>
+  <Step title="Create the key">
+    Creating a bound key needs `roles/serviceusage.apiKeysAdmin`, `roles/iam.serviceAccountUser` and `roles/iam.serviceAccountApiKeyBindingAdmin`:
+
+    ```bash
+    gcloud beta services api-keys create --project PROJECT_ID --display-name "ai-gateway" \
+      --service-account ai-gateway@PROJECT_ID.iam.gserviceaccount.com \
+      --api-target service=aiplatform.googleapis.com
+    ```
+
+    In the console, use **APIs & Services → Credentials → Create credentials → API key**, select **Authenticate API calls through a service account**, and restrict the key to the Vertex AI API. IP address restrictions are the only application restrictions such keys support; add the gateway's egress addresses if they are fixed.
+  </Step>
+</Steps>
+
+## Configure the gateway
+
+Open **Admin → Branding & providers → Google Vertex AI** and set:
+
+| Field | Purpose |
+| --- | --- |
+| Project ID | The Google Cloud project whose quota and billing the requests use |
+| Default location | `global`, `eu`, `us`, or a region such as `europe-west4`; a model's location override wins |
+| API key | The key from above. It is encrypted with `SETTINGS_ENCRYPTION_KEY` and never shown again; leave the field blank to keep it, or use **Clear key** |
+
+Save, add a Vertex AI model (below), select it under **Connection test model** and run **Test**. The result and its time are shown on the card. Until a project and key are configured, requests for Vertex AI models return `provider_not_configured`; Bedrock models keep working.
+
+The same configuration is available with [`aigctl vertex`](/docs/administration/cli) in the gateway container, which asks for the key without echoing (or reads it from standard input with `--stdin`):
+
+```bash
+kubectl -n ai-gateway exec -it deploy/ai-gateway-ai-gateway -- \
+  aigctl vertex set --project PROJECT_ID --location eu --api-key
+kubectl -n ai-gateway exec deploy/ai-gateway-ai-gateway -- aigctl vertex test gemini-4-neon
+```
+
+Automation uses `GET` and `PUT /management/v1/vertex` and `POST /management/v1/vertex/test` with the `vertex.read` and `vertex.write` scopes; see [Management API](/docs/administration/management-api#google-vertex-ai).
+
+## Locations and endpoints
+
+The location decides which Vertex AI endpoint the gateway calls, and where requests are processed:
+
+| Location | Endpoint | Processing |
+| --- | --- | --- |
+| `global` | `aiplatform.googleapis.com` | Any Google region with capacity; usually the highest availability |
+| `eu`, `us` | `aiplatform.eu.rep.googleapis.com`, `aiplatform.us.rep.googleapis.com` | Multi-region with data residency: requests stay in the EU or the US |
+| A region, such as `europe-west4` | `europe-west4-aiplatform.googleapis.com` | That region only |
+
+Requests go to `https://<endpoint>/v1/projects/<project>/locations/<location>/endpoints/openapi/chat/completions` with the key in the `x-goog-api-key` header. Not every model is offered in every location, and prices can differ by location; check the model's page in the Vertex AI Model Garden.
+
+## Add a Vertex AI model
+
+In **Admin → Models**, choose **Add model** and set **Provider** to **Google Vertex AI**. The dialog then asks for the **Vertex AI model ID** and a **Vertex location override** instead of the Bedrock fields. A model ID such as `gemini-4-neon` is sent as `google/gemini-4-neon`; a publisher-qualified ID such as `meta/llama-4-maverick-17b-128e-instruct-maas` is sent as is. The model ID is also the public ID clients send, unless you give it an [alias](/docs/administration/models-and-aws#alias-reasoning-ownership).
+
+For example, Gemini 4 Neon on the EU endpoint:
+
+| Field | Value |
+| --- | --- |
+| Provider | Google Vertex AI |
+| Vertex AI model ID | `gemini-4-neon` |
+| Vertex location override | `eu` (or empty to use the default location) |
+| Input / output price | `3.30` / `16.50` USD per million tokens |
+| Cache read price | `0.165` USD per million tokens (leave the cache write prices empty) |
+| Context window | `1048576` |
+| Max output tokens | `65536` |
+| Reasoning / effort | On, with **Reasoning control** on **Automatic** |
+
+```bash
+aigctl models create --provider vertex --model-id gemini-4-neon --name "Gemini 4 Neon" --region eu \
+  --input-price 3.3 --output-price 16.5 --cache-read-price 0.165 \
+  --context-window 1048576 --max-output-tokens 65536 --thinking on
+```
+
+**Automatic** recognizes Gemini model IDs (`gemini-…`, optionally with `google/`) and uses the **Gemini thinking level** control: `reasoning_effort` is sent to Vertex AI as its thinking level, `low`, `medium` or `high`, and also `xhigh` for Gemini 4 Neon. Other levels are lowered or raised to the nearest supported one. **Managed cache** is not offered: Vertex AI caches repeated prompt prefixes implicitly.
+
+## Gemini thought signatures
+
+When a Gemini model with thinking calls a tool, its response carries a *thought signature* for the call, and Gemini rejects the next request of the tool loop unless every earlier tool call is sent back with its signature. OpenAI-format clients drop these signatures, so the gateway keeps them: it stores the signature of each tool call per user and upstream model, for 7 days after it was last used, and puts it back on the matching tool call in later requests. Signatures of answers are kept the same way, by the answer's text. Clients that send `extra_content.google.thought_signature` on their tool calls themselves take precedence over what is stored. When the gateway has no signature for a tool call of the current turn (it expired, or another model produced the turn), it sends Gemini's documented placeholder so the request is not rejected; the model then continues without its earlier reasoning. Stored signatures are deleted with their user, and expired ones are removed hourly.
+
+## Billing and usage
+
+- Vertex AI reports completion tokens without reasoning tokens. The gateway bills and reports output as completion plus reasoning tokens, so `usage.completion_tokens` includes the thinking, as for Bedrock models.
+- Cached input comes from `prompt_tokens_details.cached_tokens` and is billed at the cache read price. A model without a cache read price bills cached tokens as ordinary input. Vertex AI reports no cache writes.
+- Usage, analytics and credits record Vertex AI models like Bedrock models. The [throughput statistics](/docs/administration/models-and-aws#throughput-and-bedrock-quotas) count them too, but Vertex AI quotas work differently from Bedrock's.
+
+## Data handling
+
+- Google does not use Vertex AI customer data to train its models.
+- Vertex AI caches prompt prefixes implicitly, for the project only and within the location: in memory, and for models such as Gemini 4 Neon also durably (encrypted at rest). Cached content is deleted within 24 hours and is not used for training. Project owners can make caching memory-only or turn it off with Vertex AI's `cacheConfig` API.
+- For abuse monitoring, Google may log prompts and responses of Frontier models for up to 30 days. Review Google's Vertex AI data governance and zero data retention terms for your agreement.
+- The gateway sends only the fields it maps from the Chat Completions request. It does not forward `web_search_options` (Grounding with Google Search) or `extra_body`, so clients cannot turn on grounding or other Vertex AI features through it.
+
+## Rotate the key
+
+Create a new key as above, save it in **Admin → Branding & providers** (or with `aigctl vertex set --api-key`), run the connection test, then delete the old key in Google Cloud.

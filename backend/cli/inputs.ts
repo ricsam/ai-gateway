@@ -72,6 +72,15 @@ export function parseRegion(flag: string | undefined, value: string): string {
   return text;
 }
 
+const VERTEX_LOCATION = /^(?:global|eu|us|[a-z]+-[a-z]+[0-9]+)$/;
+
+/** A Vertex AI location: global, the eu or us multi-region, or a region such as europe-west4. */
+export function parseVertexLocation(flag: string | undefined, value: string): string {
+  const text = value.trim().toLowerCase();
+  if (!VERTEX_LOCATION.test(text)) throw new UsageError(`${flag ? `--${flag}` : "The location"} must be a Vertex AI location: global, eu, us or a region such as europe-west4`);
+  return text;
+}
+
 const DURATION_UNITS: Record<string, number> = { h: 3_600_000, d: 86_400_000, w: 7 * 86_400_000 };
 
 /** An expiry as a duration from now (12h, 30d, 2w) or a date or time (2027-01-31, 2027-01-31T12:00:00Z), as ISO 8601. */

@@ -148,6 +148,9 @@ export async function handleBedrockProxy(request: Request, endpoint: BedrockProx
   const resolved = await resolveModel(body.modelId);
   const model = resolved?.upstream;
   if (!model) return failure(`Model "${body.modelId}" is not available for API access`, 400, "model_not_available");
+  if (model.provider !== "bedrock") {
+    return failure(`Model "${body.modelId}" is not a Bedrock model; use /v1/chat/completions`, 400, "model_not_available");
+  }
   const admission = await checkCreditAdmission(auth.principal.userId);
   if (!admission.ok) return failure(admission.message, 402, admission.code);
 

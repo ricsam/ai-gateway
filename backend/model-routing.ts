@@ -1,4 +1,5 @@
 import { validateAliasSettings, type AliasSettings } from "../shared/alias-options";
+import { MODEL_PROVIDERS } from "../shared/model-contract";
 import type { modelsTable } from "./schema";
 import {
   isReasoningEffort, resolveEffortLevel, resolveReasoningProfile, supportedReasoningEfforts, type ReasoningEffort,
@@ -76,9 +77,12 @@ export function listedModel(entry: ResolvedModel) {
   };
 }
 
+/** Providers the gateway serves; models of other providers are kept but not listed or invoked. */
+const SERVED_PROVIDERS: ReadonlySet<string> = new Set<string>(MODEL_PROVIDERS);
+
 /** One authoritative enabled catalog for invocation and discovery. No fallback from broken aliases. */
 export function resolveModelCatalog(catalog: ModelCatalog): ResolvedModel[] {
-  const models = new Map(catalog.models.filter((model) => model.enabled && model.provider === "bedrock").map((model) => [model.id, model]));
+  const models = new Map(catalog.models.filter((model) => model.enabled && SERVED_PROVIDERS.has(model.provider)).map((model) => [model.id, model]));
   const resolved: ResolvedModel[] = [...models.values()].map((model) => ({ modelId: model.modelId, name: model.name, createdAt: model.createdAt, upstream: model }));
   const aliases = new Map<string, ResolvedModel>();
   for (const alias of catalog.aliases) {

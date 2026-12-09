@@ -15,6 +15,7 @@ import { monthlySpendRemainingQuery, numberOrNull } from "./monthly-spend";
 import { generateUserApiKey, hashApiKey } from "./api-key-utils";
 import resetCredits from "./jobs/reset-credits";
 import { getBedrockClient } from "./bedrock";
+import { testVertexModel } from "./vertex";
 import {
   analyticsScope,
   getBalanceBurndown,
@@ -251,6 +252,13 @@ export const router = createRouter<typeof contract, RouterContext>(contract, {
   adminTestModel: async ({ body, request }) => {
     await requireAdmin(request);
     try {
+      if (body.provider === "vertex") {
+        const result = await testVertexModel(body.modelId, body.prompt, body.region);
+        return { status: Status.OK, body: {
+          success: true, response: result.text, inputTokens: result.inputTokens, outputTokens: result.outputTokens,
+          cost: calculateCost(result.inputTokens, result.outputTokens, body.inputPricePerMTok, body.outputPricePerMTok),
+        } };
+      }
       const client: BedrockRuntimeClient = await getBedrockClient(body.region);
       const response = await client.send(new ConverseCommand({
         modelId: body.modelId,
