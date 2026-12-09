@@ -44,6 +44,11 @@ export interface ReasoningProfile {
   thinkingOff?: { type: "disabled" } | { type: "between_tools" };
   /** Adaptive models that allow fully disabling thinking even though it is off by default. */
   thinkingOptional?: boolean;
+  /**
+   * The model always thinks and the gateway has no way to turn thinking off (Gemini thinking levels): `none` is not
+   * listed as an effort. A request for it sends no level, so the model runs at its own default.
+   */
+  thinkingAlwaysOn?: boolean;
   /** Anthropic adaptive only: request summarized thinking text (models whose default display is omitted). */
   summarizedDisplay?: boolean;
   /** Anthropic budget only: the model also accepts `output_config.effort` behind the effort-2025-11-24 beta. */
@@ -146,7 +151,7 @@ const GEMINI_XHIGH: readonly EffortLevel[] = ["low", "medium", "high", "xhigh"];
 /** Gemini on Vertex AI: thinking levels. Gemini 4 Neon adds xhigh; others take low, medium and high. */
 function geminiProfile(id: string): ReasoningProfile {
   const label = id.replace(/^gemini-/, "Gemini ").replace(/-/g, " ").replace(/\b([a-z])/g, (c) => c.toUpperCase());
-  return { style: "gemini", efforts: /^gemini-4-neon(?:$|-)/.test(id) ? GEMINI_XHIGH : BASIC_LEVELS, label, detected: true };
+  return { style: "gemini", efforts: /^gemini-4-neon(?:$|-)/.test(id) ? GEMINI_XHIGH : BASIC_LEVELS, label, detected: true, thinkingAlwaysOn: true };
 }
 
 function genericProfile(style: ReasoningStyle): ReasoningProfile {
@@ -155,7 +160,7 @@ function genericProfile(style: ReasoningStyle): ReasoningProfile {
     case "anthropic_budget": return { style, efforts: BASIC_LEVELS, label: "Claude extended thinking budget", detected: false };
     case "nova": return { style, efforts: BASIC_LEVELS, label: "Amazon Nova reasoning", detected: false };
     case "openai": return { style, efforts: BASIC_LEVELS, label: "OpenAI reasoning", detected: false };
-    case "gemini": return { style, efforts: BASIC_LEVELS, label: "Gemini thinking level", detected: false };
+    case "gemini": return { style, efforts: BASIC_LEVELS, label: "Gemini thinking level", detected: false, thinkingAlwaysOn: true };
   }
 }
 
@@ -181,8 +186,12 @@ export function resolveEffortLevel(requested: Exclude<ReasoningEffort, "none">, 
   return supported.find((level) => EFFORT_LEVELS.indexOf(level) > rank) ?? wanted;
 }
 
-/** Reasoning-effort values a client can usefully send for a model (empty when reasoning is disabled). */
+/**
+ * Reasoning-effort values a client can usefully send for a model (empty when reasoning is disabled). `none` is
+ * left out for models that always think, where it would not turn thinking off.
+ */
 export function supportedReasoningEfforts(model: { modelId: string; thinking: boolean; reasoningMode?: string | null }): ReasoningEffort[] {
   if (!model.thinking) return [];
-  return ["none", ...resolveReasoningProfile(model.modelId, model.reasoningMode).efforts];
+  const profile = resolveReasoningProfile(model.modelId, model.reasoningMode);
+  return profile.thinkingAlwaysOn ? [...profile.efforts] : ["none", ...profile.efforts];
 }

@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { isVertexLocation, isVertexProjectId, parseVertexError, vertexChatCompletionsUrl, vertexHost, vertexModelName } from "./vertex";
-import { detectReasoningProfile, supportedReasoningEfforts } from "../shared/reasoning";
+import { thinkingLevel } from "./openai-proxy/vertex";
+import type { OpenAIChatCompletionRequest } from "./openai-proxy/transform/types";
+import type { modelsTable } from "./schema";
+import { detectReasoningProfile, supportedReasoningEfforts, type ReasoningEffort } from "../shared/reasoning";
 
 describe("Vertex AI endpoints", () => {
   test("hosts follow the location", () => {
@@ -44,6 +47,29 @@ describe("Gemini reasoning profiles", () => {
   test("Gemini 4 Neon takes xhigh; other Gemini models low to high", () => {
     expect(detectReasoningProfile("gemini-4-neon")).toMatchObject({ style: "gemini", efforts: ["low", "medium", "high", "xhigh"], detected: true });
     expect(detectReasoningProfile("google/gemini-3.5-flash")).toMatchObject({ style: "gemini", efforts: ["low", "medium", "high"] });
-    expect(supportedReasoningEfforts({ modelId: "gemini-4-neon", thinking: true })).toEqual(["none", "low", "medium", "high", "xhigh"]);
+    expect(supportedReasoningEfforts({ modelId: "gemini-4-neon", thinking: true })).toEqual(["low", "medium", "high", "xhigh"]);
+  });
+
+  test("Gemini always thinks: none is not listed", () => {
+    expect(supportedReasoningEfforts({ modelId: "google/gemini-4-neon", thinking: true })).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(supportedReasoningEfforts({ modelId: "google/gemini-3.5-flash", thinking: true })).toEqual(["low", "medium", "high"]);
+    expect(supportedReasoningEfforts({ modelId: "publishers/custom-model", thinking: true, reasoningMode: "gemini" })).toEqual(["low", "medium", "high"]);
+    // Claude models still list none, also those that always think, such as Claude Opus 5.5.
+    expect(supportedReasoningEfforts({ modelId: "anthropic.claude-opus-5-5", thinking: true })[0]).toBe("none");
+  });
+
+  test("none, requested or as the default effort, sends no thinking level, so the model runs at its own default", () => {
+    const neon = (defaultReasoningEffort: ReasoningEffort | null = null) =>
+      ({ modelId: "google/gemini-4-neon", provider: "vertex", thinking: true, reasoningMode: "auto", defaultReasoningEffort }) as typeof modelsTable.$inferSelect;
+    const ask = (reasoning_effort?: ReasoningEffort): OpenAIChatCompletionRequest =>
+      ({ model: "gemini-4-neon", messages: [{ role: "user", content: "Hi" }], ...(reasoning_effort && { reasoning_effort }) });
+    expect(thinkingLevel(ask("none"), neon())).toBeUndefined();
+    expect(thinkingLevel(ask("none"), neon("medium"))).toBeUndefined();
+    expect(thinkingLevel(ask(), neon("none"))).toBeUndefined();
+    expect(thinkingLevel(ask(), neon())).toBeUndefined();
+    // Other efforts are sent as the nearest level the model takes.
+    expect(thinkingLevel(ask(), neon("medium"))).toBe("medium");
+    expect(thinkingLevel(ask("minimal"), neon())).toBe("low");
+    expect(thinkingLevel(ask("max"), neon())).toBe("xhigh");
   });
 });

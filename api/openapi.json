@@ -457,12 +457,12 @@
                 "efforts": {
                   "type": "array",
                   "items": { "type": "string", "enum": ["none", "low", "medium", "high", "xhigh", "max"] },
-                  "description": "The reasoning_effort values a request may send, lowest first. Empty for a model without reasoning enabled, and for a pinned alias and its app tiers."
+                  "description": "The reasoning_effort values a request may send, lowest first. Gemini models, which always think, don't list none. Empty for a model without reasoning enabled, and for a pinned alias and its app tiers."
                 },
                 "default_effort": {
                   "type": ["string", "null"],
                   "enum": ["none", "low", "medium", "high", "xhigh", "max", null],
-                  "description": "One of efforts: the effort a request without reasoning_effort runs at. Null when no default effort is configured or the ID takes no effort, so the model's own default applies."
+                  "description": "One of efforts: the effort a request without reasoning_effort runs at. Null when no default effort is configured (or it is none on a Gemini model, which doesn't list none) or the ID takes no effort, so the model's own default applies."
                 },
                 "effort": {
                   "type": "string",

@@ -48,10 +48,11 @@ class VertexRequestError extends Error {
 
 /**
  * The thinking level to send: a pinned alias's effort, or the request's (or
- * the model's default) when the model has reasoning controls enabled. `none`
- * leaves the model's default, as for Claude models that cannot turn thinking off.
+ * the model's default) when the model has reasoning controls enabled. Gemini
+ * always thinks, so `none` sends no level and leaves the model's default, as
+ * for Claude models that cannot turn thinking off.
  */
-function thinkingLevel(body: OpenAIChatCompletionRequest, model: Model, alias?: RoutingAlias): string | undefined {
+export function thinkingLevel(body: OpenAIChatCompletionRequest, model: Model, alias?: RoutingAlias): string | undefined {
   const profile = resolveReasoningProfile(model.modelId, model.reasoningMode);
   const pinned = alias && alias.reasoningSource !== "client" ? alias : undefined;
   if (pinned) {

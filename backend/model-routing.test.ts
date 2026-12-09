@@ -112,6 +112,21 @@ test("/v1/models maps a default effort onto the model's levels, and lists none f
     "chat-app-max": { name: "chat-app / max", effort: "none" },
   });
 });
+test("/v1/models lists a Gemini model and its client alias without none, and a none default as null: the model's own default", () => {
+  const data = catalog();
+  data.models = [{ ...data.models[0]!, provider: "vertex", modelId: "google/gemini-4-neon", name: "Gemini 4 Neon (EU)", region: "eu", defaultReasoningEffort: "high" }];
+  data.aliases[0] = { ...data.aliases[0]!, modelId: "gemini-4-neon", name: "Gemini 4 Neon", reasoningSource: "client" };
+  data.apps = [];
+  const efforts = ["low", "medium", "high", "xhigh"];
+  expect(listing(data)).toMatchObject({
+    "google/gemini-4-neon": { efforts, default_effort: "high" },
+    "gemini-4-neon": { name: "Gemini 4 Neon", efforts, default_effort: "high" },
+  });
+  // For none, requests send no thinking level and run at the model's own default, as without a default effort.
+  data.models[0]!.defaultReasoningEffort = "none";
+  expect(listing(data)["gemini-4-neon"]).toMatchObject({ efforts, default_effort: null });
+  expect(listing(data)["google/gemini-4-neon"]).toMatchObject({ efforts, default_effort: null });
+});
 test("/v1/models lists each ID's context window and output limit: an alias's and its app tiers' are its upstream model's", () => {
   const data = catalog();
   data.models[0] = { ...data.models[0]!, contextWindow: 1_000_000, maxOutputTokens: 128_000 };

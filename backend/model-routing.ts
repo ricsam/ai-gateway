@@ -35,11 +35,13 @@ export function modelReasoningMetadata({ upstream: model, alias }: ResolvedModel
 }
 
 /** The effort a request to `model` without `reasoning_effort` runs at, as one of `supportedReasoningEfforts(model)`:
- * its configured default mapped onto the levels it takes (as requests are), or null when it has none. */
+ * its configured default mapped onto the levels it takes (as requests are), or null when it has none. A default of
+ * `none` is null too on a model that always thinks, which doesn't list `none`: it runs at the model's own default. */
 function effectiveDefaultEffort(model: Model): ReasoningEffort | null {
   if (!model.thinking || !isReasoningEffort(model.defaultReasoningEffort)) return null;
-  if (model.defaultReasoningEffort === "none") return "none";
-  return resolveEffortLevel(model.defaultReasoningEffort, resolveReasoningProfile(model.modelId, model.reasoningMode).efforts);
+  const profile = resolveReasoningProfile(model.modelId, model.reasoningMode);
+  if (model.defaultReasoningEffort === "none") return profile.thinkingAlwaysOn ? null : "none";
+  return resolveEffortLevel(model.defaultReasoningEffort, profile.efforts);
 }
 
 /**
@@ -49,8 +51,9 @@ function effectiveDefaultEffort(model: Model): ReasoningEffort | null {
  * configured rates in USD per million tokens (optional cache rates are null when unset); an alias and its app tiers
  * list their upstream model's limits and pricing. `efforts` are the `reasoning_effort` values a request may send
  * (none for a pinned alias, or a model without reasoning enabled); `default_effort` is the one a request without
- * `reasoning_effort` runs at, or null when no default effort is configured. Pinned aliases and their app tiers also
- * list `effort`, the effort every request runs at: `none` when the alias turns thinking off without one.
+ * `reasoning_effort` runs at, or null when no default effort is configured (or it is `none` on a model that always
+ * thinks), so the model's own default applies. Pinned aliases and their app tiers also list `effort`, the effort
+ * every request runs at: `none` when the alias turns thinking off without one.
  */
 export function listedModel(entry: ResolvedModel) {
   const { upstream: model, alias } = entry;
