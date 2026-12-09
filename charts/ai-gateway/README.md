@@ -1,6 +1,6 @@
 # AI Gateway Helm chart
 
-Deploys the OpenAI-compatible AI Gateway for AWS Bedrock, an optional single-node TimescaleDB, a migration Job, Service, and optional Ingress.
+Deploys the OpenAI-compatible AI Gateway for AWS Bedrock and Google Vertex AI, an optional single-node TimescaleDB, a migration Job, Service, and optional Ingress.
 
 ## Published repository
 
@@ -15,7 +15,7 @@ helm search repo ai-gateway/ai-gateway
 The chart pins the public multi-platform image containing this release's application changes:
 
 ```text
-ghcr.io/ricsam/ai-gateway:sha-112f47725e98202f970e768ad321944c1fd678ab
+ghcr.io/ricsam/ai-gateway:sha-a0ac55902271428d01b96ef4e6217e1c80e38eff
 ```
 
 Every image publish creates an immutable `sha-<full-commit-sha>` tag. Git tags pushed directly to GitHub are published with the same name. Override `image.tag` only to select another build; chart `appVersion` identifies its default application build.
@@ -43,6 +43,16 @@ kubectl -n ai-gateway exec -it deploy/ai-gateway-ai-gateway -- aigctl setup init
 ```
 
 Inside the container aigctl uses the pod's own database access, so anyone allowed to exec into the gateway's pods can administer it. See [Management CLI](https://github.com/ricsam/ai-gateway/blob/main/docs/administration/cli.mdx).
+
+## Upgrading to 0.1.22
+
+This release adds migration `0009_vertex_ai`, which the pre-upgrade migration Job applies before the new application starts. It creates the `vertex_configuration` table with one empty row (no project, location or API key) and the empty `thought_signatures` table: it is fast, needs no backfill and changes no existing data, and existing models stay on Bedrock. Upgrading from 0.1.19 through 0.1.21 needs no other steps. From 0.1.10 through 0.1.18, the pre-upgrade migration Job also applies the 0.1.19 migration (and from 0.1.10 or 0.1.11 the 0.1.12 migration, from 0.1.13 or earlier the 0.1.14 migration), and from 0.1.18 or earlier, register the new OpenID Connect callback before upgrading, as described under 0.1.19. Upgrading from 0.1.9 or earlier still applies the 0.1.10 migration, so follow the 0.1.10 procedure below. The migration only adds tables, so an earlier application image still runs against the upgraded database; it neither lists nor serves Vertex AI models.
+
+- **Google Vertex AI as a second provider.** Models with provider `vertex`, such as Gemini 4 Neon, are served by `/v1/chat/completions` through Vertex AI's OpenAI-compatible Chat Completions endpoint, with an API key bound to a service account. Nothing changes until you configure it: set the project, the default location (`global`, `eu`, `us` or a region such as `europe-west4`) and the API key in **Admin → Brand & providers → Google Vertex AI**, with `aigctl vertex set` and `aigctl vertex test`, or at `/management/v1/vertex`, then add models with provider **Google Vertex AI** in **Admin → Models** or with `aigctl models create --provider vertex`. A model's region field overrides the location. The API key is encrypted with `SETTINGS_ENCRYPTION_KEY`, like the AWS credentials. Until a project and key are configured, Vertex AI models return `503 provider_not_configured`. See [Google Vertex AI](https://github.com/ricsam/ai-gateway/blob/main/docs/administration/vertex-ai.mdx), which also covers the IAM role and the organization policy the key needs.
+- **Egress.** The pods call the location's endpoint over HTTPS: `aiplatform.googleapis.com` for `global`, `aiplatform.eu.rep.googleapis.com` or `aiplatform.us.rep.googleapis.com` for the multi-regions, and `<region>-aiplatform.googleapis.com` for a region. The chart adds no NetworkPolicy; allow these hosts where you restrict egress yourself. Image URLs in requests for Vertex AI models are downloaded by the gateway under its existing image URL policy and sent to Vertex AI as data URLs.
+- **Management keys.** `/management/v1/vertex` needs the new scopes `vertex.read` and `vertex.write`. Administrator sessions and `aigctl` in the pod hold every scope, but existing management keys don't gain new ones: create a key with `--scope 'vertex.*'` to manage Vertex AI with `aigctl --server` or automation.
+- **Gemini.** **Automatic** reasoning control recognizes `gemini-*` model IDs and sends `reasoning_effort` as Gemini's thinking level (`low`, `medium` and `high`, and `xhigh` for Gemini 4 Neon). Gemini rejects tool calls sent back without their thought signatures, which OpenAI-format clients drop, so the gateway stores them in `thought_signatures`, per user and upstream model, for 7 days after their last use, and puts them back; they are deleted with their user, and expired ones hourly. Output is billed as completion plus reasoning tokens, and cached tokens at the cache read price (as input when the model has none). `web_search_options` and `extra_body` are not forwarded.
+- The native `/api/gateway/bedrock/*` endpoints answer `400 model_not_available` for Vertex AI models. Bedrock models work as in 0.1.21, and the **Brand & AWS** admin page is now **Brand & providers**.
 
 ## Upgrading to 0.1.21
 
