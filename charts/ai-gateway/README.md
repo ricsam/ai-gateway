@@ -15,7 +15,7 @@ helm search repo ai-gateway/ai-gateway
 The chart pins the public multi-platform image containing this release's application changes:
 
 ```text
-ghcr.io/ricsam/ai-gateway:sha-a0ac55902271428d01b96ef4e6217e1c80e38eff
+ghcr.io/ricsam/ai-gateway:sha-57fca8224d2d1ea76ef918bd1ea146793364f4c2
 ```
 
 Every image publish creates an immutable `sha-<full-commit-sha>` tag. Git tags pushed directly to GitHub are published with the same name. Override `image.tag` only to select another build; chart `appVersion` identifies its default application build.
@@ -43,6 +43,12 @@ kubectl -n ai-gateway exec -it deploy/ai-gateway-ai-gateway -- aigctl setup init
 ```
 
 Inside the container aigctl uses the pod's own database access, so anyone allowed to exec into the gateway's pods can administer it. See [Management CLI](https://github.com/ricsam/ai-gateway/blob/main/docs/administration/cli.mdx).
+
+## Upgrading to 0.1.23
+
+This release adds no database migration; upgrading from 0.1.22 needs no special steps. From 0.1.19 through 0.1.21, the pre-upgrade migration Job also applies the 0.1.22 migration `0009_vertex_ai`, described below, and the notes for earlier releases still apply.
+
+- **Gemini efforts without `none`.** Gemini models on Vertex AI always think, so `GET /v1/models` no longer lists `none` among their `efforts`: Gemini 4 Neon lists `low`, `medium`, `high` and `xhigh`, other Gemini models `low`, `medium` and `high`. Their aliases and app tiers follow. A request that still sends `reasoning_effort: "none"` is accepted and runs at the model's own default, as before. A Gemini model whose default effort is `none` lists `default_effort: null`. Other models, Claude included, are unchanged. Clients that import the efforts, such as Octomerge's model connections, drop `none` for Gemini models when they next read `/v1/models`.
 
 ## Upgrading to 0.1.22
 
