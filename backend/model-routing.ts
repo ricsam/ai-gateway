@@ -2,7 +2,7 @@ import { validateAliasSettings, type AliasSettings } from "../shared/alias-optio
 import { MODEL_PROVIDERS } from "../shared/model-contract";
 import type { modelsTable } from "./schema";
 import {
-  isReasoningEffort, resolveEffortLevel, resolveReasoningProfile, supportedReasoningEfforts, type ReasoningEffort,
+  isReasoningEffort, requestedEffortLevel, resolveReasoningProfile, supportedReasoningEfforts, type ReasoningEffort,
 } from "../shared/reasoning";
 
 type Model = typeof modelsTable.$inferSelect;
@@ -38,8 +38,8 @@ export function modelReasoningMetadata({ upstream: model, alias }: ResolvedModel
  * its configured default mapped onto the levels it takes (as requests are), or null when it has none. */
 function effectiveDefaultEffort(model: Model): ReasoningEffort | null {
   if (!model.thinking || !isReasoningEffort(model.defaultReasoningEffort)) return null;
-  if (model.defaultReasoningEffort === "none") return "none";
-  return resolveEffortLevel(model.defaultReasoningEffort, resolveReasoningProfile(model.modelId, model.reasoningMode).efforts);
+  const profile = resolveReasoningProfile(model.modelId, model.reasoningMode);
+  return requestedEffortLevel(model.defaultReasoningEffort, profile) ?? "none";
 }
 
 /**

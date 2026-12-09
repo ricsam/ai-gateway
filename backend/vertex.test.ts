@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { isVertexLocation, isVertexProjectId, parseVertexError, vertexChatCompletionsUrl, vertexHost, vertexModelName } from "./vertex";
-import { detectReasoningProfile, supportedReasoningEfforts } from "../shared/reasoning";
+import { detectReasoningProfile, requestedEffortLevel, resolveReasoningProfile, supportedReasoningEfforts } from "../shared/reasoning";
 
 describe("Vertex AI endpoints", () => {
   test("hosts follow the location", () => {
@@ -44,6 +44,19 @@ describe("Gemini reasoning profiles", () => {
   test("Gemini 4 Neon takes xhigh; other Gemini models low to high", () => {
     expect(detectReasoningProfile("gemini-4-neon")).toMatchObject({ style: "gemini", efforts: ["low", "medium", "high", "xhigh"], detected: true });
     expect(detectReasoningProfile("google/gemini-3.5-flash")).toMatchObject({ style: "gemini", efforts: ["low", "medium", "high"] });
-    expect(supportedReasoningEfforts({ modelId: "gemini-4-neon", thinking: true })).toEqual(["none", "low", "medium", "high", "xhigh"]);
+    expect(supportedReasoningEfforts({ modelId: "gemini-4-neon", thinking: true })).toEqual(["low", "medium", "high", "xhigh"]);
+  });
+
+  test("Gemini always thinks: none is not listed, and a request for it runs at the lowest level", () => {
+    expect(supportedReasoningEfforts({ modelId: "google/gemini-4-neon", thinking: true })).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(supportedReasoningEfforts({ modelId: "google/gemini-3.5-flash", thinking: true })).toEqual(["low", "medium", "high"]);
+    expect(supportedReasoningEfforts({ modelId: "publishers/custom-model", thinking: true, reasoningMode: "gemini" })).toEqual(["low", "medium", "high"]);
+    const neon = resolveReasoningProfile("google/gemini-4-neon", "auto");
+    expect(requestedEffortLevel("none", neon)).toBe("low");
+    expect(requestedEffortLevel("minimal", neon)).toBe("low");
+    expect(requestedEffortLevel("max", neon)).toBe("xhigh");
+    // Models that can turn thinking off still list none and send no level for it.
+    expect(supportedReasoningEfforts({ modelId: "anthropic.claude-opus-5-5", thinking: true })[0]).toBe("none");
+    expect(requestedEffortLevel("none", resolveReasoningProfile("anthropic.claude-opus-5-5", "auto"))).toBeUndefined();
   });
 });

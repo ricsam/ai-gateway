@@ -7,7 +7,7 @@
  * put back (see transform/vertex.ts).
  */
 import { validateAliasSettings } from "../../shared/alias-options";
-import { isReasoningEffort, resolveEffortLevel, resolveReasoningProfile } from "../../shared/reasoning";
+import { isReasoningEffort, requestedEffortLevel, resolveEffortLevel, resolveReasoningProfile } from "../../shared/reasoning";
 import { calculateCostBreakdown, deductCredits } from "../credit-service";
 import type { RoutingAlias } from "../model-routing";
 import type { ProxyPrincipal } from "../proxy-auth";
@@ -60,8 +60,8 @@ function thinkingLevel(body: OpenAIChatCompletionRequest, model: Model, alias?: 
     return pinned.thinking && pinned.effort ? resolveEffortLevel(pinned.effort, profile.efforts) : undefined;
   }
   const requested = body.reasoning_effort ?? (isReasoningEffort(model.defaultReasoningEffort) ? model.defaultReasoningEffort : undefined);
-  if (!model.thinking || !requested || requested === "none") return undefined;
-  return resolveEffortLevel(requested, profile.efforts);
+  if (!model.thinking || !requested) return undefined;
+  return requestedEffortLevel(requested, profile);
 }
 
 /** The OpenAI error for a failed Vertex call; Vertex's own messages are kept, addresses are not. */
