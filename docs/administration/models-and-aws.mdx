@@ -60,7 +60,7 @@ With **Reasoning / effort** enabled, API clients and the playground can send `re
 | Claude extended thinking budget | `thinking: {type: "enabled", budget_tokens}` | Claude 4.5 and earlier, Claude 3.7 Sonnet |
 | Amazon Nova reasoning effort | `reasoningConfig.maxReasoningEffort` | Amazon Nova 2 |
 | OpenAI reasoning effort | `reasoning_effort` | OpenAI gpt-oss |
-| Gemini thinking level | Vertex AI `reasoning_effort` (thinking level) | Gemini on [Vertex AI](/docs/administration/vertex-ai#add-a-vertex-ai-model) |
+| Gemini thinking level | Vertex AI `thinking_config` (thinking level, with thought summaries) | Gemini on [Vertex AI](/docs/administration/vertex-ai#add-a-vertex-ai-model) |
 
 **Automatic** recognizes Bedrock model IDs, cross-Region inference profile IDs (`us.`, `eu.`, `global.`, and similar prefixes), and ARNs that contain the model name. The dialog shows what was detected and which effort levels the model accepts. Unsupported levels in requests are lowered to the nearest supported level. Identifiers that do not reveal the model — for example application inference profile or provisioned-throughput ARNs — keep the historical Claude thinking-budget behavior, so choose the matching control explicitly for them.
 

@@ -9,6 +9,13 @@
  * first tool call of a turn and on answers. Vertex rejects a tool call sent
  * back without its signature, and OpenAI-format clients drop them, so the
  * gateway stores them by tool call ID or answer text and puts them back.
+ *
+ * Gemini returns summaries of its thinking only when Gemini's own
+ * `thinking_config` asks for them, which Vertex refuses next to
+ * `reasoning_effort`. Vertex puts them in `content`: streamed as deltas marked
+ * `extra_content.google.thought`, otherwise in `<think>` tags before the
+ * answer. The gateway returns them as `reasoning_content`, like Claude's
+ * reasoning on Bedrock, and keeps them out of the answer and its signature.
  */
 import { createHash } from "node:crypto";
 import { decodeImageDataUrl, imageUrlKind, ImageInputError, type ResolvedImage } from "../images";
@@ -89,8 +96,13 @@ export interface VertexRequestOptions {
   /** Vertex's model name, such as google/gemini-4-neon. */
   model: string;
   maxTokens: number;
-  /** Thinking level to send as reasoning_effort; undefined leaves the model default. */
+  /** Thinking level to send; undefined leaves the model default. */
   effort?: string;
+  /**
+   * Gemini: ask for thought summaries. The level then goes in Gemini's
+   * `thinking_config` instead of `reasoning_effort`, which Vertex refuses next to it.
+   */
+  includeThoughts?: boolean;
   stream: boolean;
   remoteImages?: ReadonlyMap<string, ResolvedImage>;
   /** Stored signatures by lookup key. */
@@ -142,7 +154,11 @@ export function buildVertexRequest(body: OpenAIChatCompletionRequest, options: V
   for (const key of FORWARDED_OPTIONS) {
     if (body[key] !== undefined) request[key] = body[key];
   }
-  if (options.effort) request.reasoning_effort = options.effort;
+  if (options.includeThoughts) {
+    request.extra_body = { google: { thinking_config: { include_thoughts: true, ...(options.effort && { thinking_level: options.effort }) } } };
+  } else if (options.effort) {
+    request.reasoning_effort = options.effort;
+  }
   if (options.stream) {
     request.stream = true;
     request.stream_options = { include_usage: true };
@@ -202,7 +218,75 @@ export function finishReason(value: unknown): "stop" | "length" | "tool_calls" |
   return typeof value === "string" && FINISH_REASONS.has(value) ? value as "stop" | "length" | "tool_calls" | "content_filter" : "stop";
 }
 
-/** Signatures of a response message by lookup key. */
+/** Whether Vertex marked a message or delta as holding thought summaries (`extra_content.google.thought`). */
+export function isThought(extra: unknown): extra is Json {
+  return isObject(extra) && isObject(extra.google) && extra.google.thought === true;
+}
+
+/** extra_content without the thought mark, which `reasoning_content` replaces; undefined when nothing is left. */
+function withoutThoughtMark(extra: Json): Json | undefined {
+  const { google, ...rest } = extra;
+  const { thought: _thought, ...kept } = isObject(google) ? google : {};
+  const result: Json = { ...rest, ...(Object.keys(kept).length > 0 && { google: kept }) };
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+const THOUGHT_BLOCK = /<think>\n?([\s\S]*?)\n?<\/think>\n*/g;
+
+/**
+ * The thought summaries and the answer of a complete (not streamed) message's
+ * content, where Vertex puts each run of thoughts in `<think>` tags.
+ */
+export function splitThoughts(content: string): { reasoning: string; answer: string } {
+  const thoughts: string[] = [];
+  const answer = content.replace(THOUGHT_BLOCK, (_block, thought: string) => {
+    if (thought.trim()) thoughts.push(thought.trim());
+    return "";
+  });
+  return { reasoning: thoughts.join("\n\n"), answer };
+}
+
+/**
+ * The message of a Vertex response choice as the client gets it: thought
+ * summaries in `reasoning_content` and the answer in `content`, with the
+ * signatures, so clients may send them back.
+ */
+export function responseMessage(message: unknown): Json {
+  const value = isObject(message) ? message : {};
+  let content = typeof value.content === "string" ? value.content : null;
+  let reasoning = typeof value.reasoning_content === "string" ? value.reasoning_content : "";
+  let extra = isObject(value.extra_content) ? value.extra_content : undefined;
+  if (isThought(extra)) {
+    if (content !== null) {
+      const split = splitThoughts(content);
+      reasoning = [reasoning, split.reasoning].filter(Boolean).join("\n\n");
+      content = split.answer || null;
+    }
+    extra = withoutThoughtMark(extra);
+  }
+  return {
+    role: "assistant",
+    content,
+    ...(reasoning && { reasoning_content: reasoning }),
+    ...(Array.isArray(value.tool_calls) && value.tool_calls.length > 0 && { tool_calls: value.tool_calls }),
+    ...(extra && { extra_content: extra }),
+  };
+}
+
+/** A streamed Vertex delta as the client gets it: the text of a thought summary goes in `reasoning_content`. */
+export function responseDelta(delta: unknown): Json {
+  if (!isObject(delta)) return {};
+  const { content, extra_content: extra, ...rest } = delta;
+  if (!isThought(extra)) return delta;
+  const kept = withoutThoughtMark(extra);
+  return {
+    ...rest,
+    ...(typeof content === "string" && content && { reasoning_content: content }),
+    ...(kept && { extra_content: kept }),
+  };
+}
+
+/** Signatures of a response message, as the client gets it (see responseMessage), by lookup key. */
 export function messageSignatures(message: unknown): Map<string, string> {
   const signatures = new Map<string, string>();
   if (!isObject(message)) return signatures;
@@ -215,7 +299,7 @@ export function messageSignatures(message: unknown): Map<string, string> {
   return signatures;
 }
 
-/** Collects the signatures of a streamed response as its deltas arrive. */
+/** Collects the signatures of a streamed response as its deltas arrive. The answer text leaves out thought summaries. */
 export class StreamingSignatureCapture {
   private readonly toolIds = new Map<number, string>();
   private readonly toolSignatures = new Map<number, string>();
@@ -224,7 +308,7 @@ export class StreamingSignatureCapture {
 
   delta(delta: unknown): void {
     if (!isObject(delta)) return;
-    if (typeof delta.content === "string") this.text += delta.content;
+    if (typeof delta.content === "string" && !isThought(delta.extra_content)) this.text += delta.content;
     const signature = signatureOf(delta.extra_content);
     if (signature) this.textSignature = signature;
     for (const call of Array.isArray(delta.tool_calls) ? delta.tool_calls : []) {

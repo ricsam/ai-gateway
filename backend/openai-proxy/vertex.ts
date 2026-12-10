@@ -3,8 +3,9 @@
  * `vertex` are sent to Vertex AI's OpenAI-compatible Chat Completions
  * endpoint. Authentication, credit admission, the output limit and image
  * downloads happen in the handler before this; here the request is built,
- * sent, billed and returned, and Gemini's thought signatures are stored and
- * put back (see transform/vertex.ts).
+ * sent, billed and returned, Gemini's thought summaries are returned as
+ * `reasoning_content`, and its thought signatures are stored and put back
+ * (see transform/vertex.ts).
  */
 import { validateAliasSettings } from "../../shared/alias-options";
 import { isReasoningEffort, resolveEffortLevel, resolveReasoningProfile } from "../../shared/reasoning";
@@ -24,8 +25,8 @@ import type { OpenAIChatCompletionRequest, OpenAIError, OpenAIUsage } from "./tr
 import { settledUsage } from "./transform/usage";
 import { unixTimestamp } from "./transform/utils";
 import {
-  buildVertexRequest, finishReason, messageSignatures, signatureLookupKeys, sseData, StreamingSignatureCapture, vertexUsage,
-  type BilledUsage, type VertexUsage,
+  buildVertexRequest, finishReason, messageSignatures, responseDelta, responseMessage, signatureLookupKeys, sseData, StreamingSignatureCapture,
+  vertexUsage, type BilledUsage, type VertexUsage,
 } from "./transform/vertex";
 
 type Model = typeof modelsTable.$inferSelect;
@@ -63,6 +64,14 @@ export function thinkingLevel(body: OpenAIChatCompletionRequest, model: Model, a
   const requested = body.reasoning_effort ?? (isReasoningEffort(model.defaultReasoningEffort) ? model.defaultReasoningEffort : undefined);
   if (!model.thinking || !requested || requested === "none") return undefined;
   return resolveEffortLevel(requested, profile.efforts);
+}
+
+/**
+ * Whether to ask for thought summaries: for Gemini models with reasoning
+ * enabled, at every effort, since Gemini thinks at its default level too.
+ */
+export function includesThoughts(model: Model): boolean {
+  return model.thinking && resolveReasoningProfile(model.modelId, model.reasoningMode).style === "gemini";
 }
 
 /** The OpenAI error for a failed Vertex call; Vertex's own messages are kept, addresses are not. */
@@ -155,6 +164,7 @@ export async function handleVertexChatCompletion(params: VertexChatParams): Prom
     model: vertexModelName(model.modelId),
     maxTokens: body.max_tokens ?? model.maxOutputTokens,
     effort,
+    includeThoughts: includesThoughts(model),
     stream: streaming,
     remoteImages: params.remoteImages,
     signatures,
@@ -184,23 +194,12 @@ export async function handleVertexChatCompletion(params: VertexChatParams): Prom
   }
 }
 
-/** The message of a Vertex response choice, as the client gets it (signatures included, so clients may send them back). */
-function responseMessage(message: unknown): Json {
-  const value = isObject(message) ? message : {};
-  return {
-    role: "assistant",
-    content: typeof value.content === "string" ? value.content : null,
-    ...(typeof value.reasoning_content === "string" && { reasoning_content: value.reasoning_content }),
-    ...(Array.isArray(value.tool_calls) && value.tool_calls.length > 0 && { tool_calls: value.tool_calls }),
-    ...(isObject(value.extra_content) && { extra_content: value.extra_content }),
-  };
-}
-
 async function completeResponse(params: VertexChatParams, raw: unknown): Promise<Response> {
   const { body, model, principal, requestId } = params;
   const value = isObject(raw) ? raw : {};
   const choices = Array.isArray(value.choices) ? value.choices.filter(isObject) : [];
   const { usage, billed } = vertexUsage(value.usage as VertexUsage | undefined, model.cacheReadPricePerMTok !== null);
+  const messages = choices.map((choice) => responseMessage(choice.message));
   const result: Json = {
     id: requestId,
     object: "chat.completion",
@@ -208,13 +207,14 @@ async function completeResponse(params: VertexChatParams, raw: unknown): Promise
     model: body.model,
     choices: choices.map((choice, index) => ({
       index: typeof choice.index === "number" ? choice.index : index,
-      message: responseMessage(choice.message),
+      message: messages[index],
       finish_reason: finishReason(choice.finish_reason) ?? "stop",
       logprobs: null,
     })),
     usage,
   };
-  const stored = storeSignatures(principal, model, messageSignatures(choices[0]?.message), requestId);
+  // Keyed by the answer as the client sends it back: without the thought summaries.
+  const stored = storeSignatures(principal, model, messageSignatures(messages[0]), requestId);
   if (!isObject(value.usage)) {
     result.usage = { ...usage, cost_details: { currency: "USD", status: "unavailable" } };
   } else {
@@ -287,13 +287,14 @@ function streamResponse(params: VertexChatParams, response: Response, upstreamAb
           if (isObject(event.usage)) rawUsage = event.usage as VertexUsage;
           const choices = Array.isArray(event.choices) ? event.choices.filter(isObject) : [];
           if (choices.length === 0) continue;
-          for (const choice of choices) capture.delta(choice.delta);
+          const deltas = choices.map((choice) => responseDelta(choice.delta));
+          for (const delta of deltas) capture.delta(delta);
           chunks++;
           if (!send({
             id: requestId, object: "chat.completion.chunk", created, model: body.model,
             choices: choices.map((choice, index) => ({
               index: typeof choice.index === "number" ? choice.index : index,
-              delta: isObject(choice.delta) ? choice.delta : {},
+              delta: deltas[index],
               finish_reason: finishReason(choice.finish_reason),
               logprobs: null,
             })),
