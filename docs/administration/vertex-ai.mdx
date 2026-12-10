@@ -110,7 +110,11 @@ aigctl models create --provider vertex --model-id gemini-4-neon --name "Gemini 4
   --context-window 1048576 --max-output-tokens 65536 --thinking on
 ```
 
-**Automatic** recognizes Gemini model IDs (`gemini-…`, optionally with `google/`) and uses the **Gemini thinking level** control: `reasoning_effort` is sent to Vertex AI as its thinking level, `low`, `medium` or `high`, and also `xhigh` for Gemini 4 Neon. Other levels are lowered or raised to the nearest supported one. Gemini models always think, so `/v1/models` does not list `none` for them. A request with `reasoning_effort: "none"` (or a default effort of `none`) sends no thinking level, so the model runs at its own default level, as Claude models that can't turn thinking off do. **Managed cache** is not offered: Vertex AI caches repeated prompt prefixes implicitly.
+**Automatic** recognizes Gemini model IDs (`gemini-…`, optionally with `google/`) and uses the **Gemini thinking level** control: `reasoning_effort` is sent to Vertex AI as Gemini's thinking level, `low`, `medium` or `high`, and also `xhigh` for Gemini 4 Neon. Other levels are lowered or raised to the nearest supported one. Gemini models always think, so `/v1/models` does not list `none` for them. A request with `reasoning_effort: "none"` (or a default effort of `none`) sends no thinking level, so the model runs at its own default level, as Claude models that can't turn thinking off do. **Managed cache** is not offered: Vertex AI caches repeated prompt prefixes implicitly.
+
+## Gemini thought summaries
+
+Gemini shows its thinking only when asked, and then as summaries of its thoughts. For Gemini models with **Reasoning / effort** on, the gateway asks for them at every effort: it sends the thinking level in Gemini's `thinking_config` with `include_thoughts`, instead of OpenAI's `reasoning_effort`, with which Vertex AI returns no thoughts and which it refuses next to `thinking_config`. Vertex AI returns the summaries in the message text: marked as thoughts when streaming, in `<think>` tags otherwise. The gateway moves them to `reasoning_content`, where clients such as opencode show them as thinking, as they do for Claude's reasoning on Bedrock (see [Reasoning effort](/docs/chat-completions#reasoning-effort)). The answer in `content`, and the signature stored for it, leave them out, and they are not sent back to Gemini in later turns. Summaries cost nothing extra, since the thinking tokens are billed either way. Gemini sometimes leaves short thinking without a summary.
 
 ## Gemini thought signatures
 
@@ -127,7 +131,7 @@ When a Gemini model with thinking calls a tool, its response carries a *thought 
 - Google does not use Vertex AI customer data to train its models.
 - Vertex AI caches prompt prefixes implicitly, for the project only and within the location: in memory, and for models such as Gemini 4 Neon also durably (encrypted at rest). Cached content is deleted within 24 hours and is not used for training. Project owners can make caching memory-only or turn it off with Vertex AI's `cacheConfig` API.
 - For abuse monitoring, Google may log prompts and responses of Frontier models for up to 30 days. Review Google's Vertex AI data governance and zero data retention terms for your agreement.
-- The gateway sends only the fields it maps from the Chat Completions request. It does not forward `web_search_options` (Grounding with Google Search) or `extra_body`, so clients cannot turn on grounding or other Vertex AI features through it.
+- The gateway sends only the fields it maps from the Chat Completions request. It does not forward `web_search_options` (Grounding with Google Search) or a client's `extra_body` (it sets `extra_body` itself, only for Gemini's thinking configuration), so clients cannot turn on grounding or other Vertex AI features through it.
 
 ## Rotate the key
 

@@ -196,7 +196,7 @@ The gateway translates the value for the model family on Bedrock:
 - Claude's thinking modes require default sampling, so the gateway omits `temperature` and `top_p` whenever it turns reasoning on for a Claude model. At `high` effort, Nova 2 also rejects `temperature`, `top_p`, and an output cap, so those are omitted for that request.
 - Changing effort or thinking settings starts a new Anthropic prompt-cache prefix. Keep effort constant within a cached conversation.
 
-Readable reasoning appears in the non-standard `reasoning_content` field: `choices[0].delta.reasoning_content` when streaming and `choices[0].message.reasoning_content` otherwise. The gateway requests summarized thinking on Claude models whose default is to omit thinking text. Adaptive models may skip thinking for simple prompts, in which case no reasoning is returned.
+Readable reasoning appears in the non-standard `reasoning_content` field: `choices[0].delta.reasoning_content` when streaming and `choices[0].message.reasoning_content` otherwise. The gateway requests summarized thinking on Claude models whose default is to omit thinking text, and thought summaries from Gemini models on Vertex AI (see [Gemini thought summaries](/docs/administration/vertex-ai#gemini-thought-summaries)). Adaptive models may skip thinking for simple prompts, and Gemini may leave short thinking without a summary; then no reasoning is returned.
 
 Discover which values a model accepts in the model catalog: the dashboard's model pricing page lists each model's effort levels.
 

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { isVertexLocation, isVertexProjectId, parseVertexError, vertexChatCompletionsUrl, vertexHost, vertexModelName } from "./vertex";
-import { thinkingLevel } from "./openai-proxy/vertex";
+import { includesThoughts, thinkingLevel } from "./openai-proxy/vertex";
 import type { OpenAIChatCompletionRequest } from "./openai-proxy/transform/types";
 import type { modelsTable } from "./schema";
 import { detectReasoningProfile, supportedReasoningEfforts, type ReasoningEffort } from "../shared/reasoning";
@@ -71,5 +71,14 @@ describe("Gemini reasoning profiles", () => {
     expect(thinkingLevel(ask(), neon("medium"))).toBe("medium");
     expect(thinkingLevel(ask("minimal"), neon())).toBe("low");
     expect(thinkingLevel(ask("max"), neon())).toBe("xhigh");
+  });
+
+  test("thought summaries are asked for from Gemini models with reasoning enabled only", () => {
+    const model = (modelId: string, thinking: boolean, reasoningMode = "auto") =>
+      ({ modelId, provider: "vertex", thinking, reasoningMode, defaultReasoningEffort: null }) as typeof modelsTable.$inferSelect;
+    expect(includesThoughts(model("google/gemini-4-neon", true))).toBe(true);
+    expect(includesThoughts(model("publishers/custom-model", true, "gemini"))).toBe(true);
+    expect(includesThoughts(model("google/gemini-4-neon", false))).toBe(false);
+    expect(includesThoughts(model("meta/llama-4-maverick", true))).toBe(false);
   });
 });

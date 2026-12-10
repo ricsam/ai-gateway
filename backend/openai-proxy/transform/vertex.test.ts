@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
-  buildVertexRequest, finishReason, messageSignatures, signatureLookupKeys, SKIP_SIGNATURE, sseData, StreamingSignatureCapture,
-  textSignatureKey, toolSignatureKey, vertexUsage,
+  buildVertexRequest, finishReason, messageSignatures, responseDelta, responseMessage, signatureLookupKeys, SKIP_SIGNATURE, splitThoughts, sseData,
+  StreamingSignatureCapture, textSignatureKey, toolSignatureKey, vertexUsage,
 } from "./vertex";
 import { validateChatCompletionRequest } from "./validate";
 import type { OpenAIChatCompletionRequest } from "./types";
@@ -36,6 +36,21 @@ describe("buildVertexRequest", () => {
       model: "google/gemini-4-neon", max_tokens: 1000, reasoning_effort: "high", temperature: 0.5, stop: ["x"], tool_choice: "auto",
       messages: [{ role: "system", content: "Be brief" }, { role: "user", content: "Hi" }],
     });
+  });
+
+  test("asks Gemini for thought summaries, with the level in its thinking_config instead of reasoning_effort", () => {
+    const body = request({
+      messages: [{ role: "user", content: "Hi" }],
+      extra_body: { google: { thought_tag_marker: "think", thinking_config: { include_thoughts: false, thinking_budget: 1 } } },
+    });
+    const { request: built } = buildVertexRequest(body, { ...options, effort: "xhigh", includeThoughts: true });
+    expect(built).toEqual({
+      model: "google/gemini-4-neon", max_tokens: 1000, messages: [{ role: "user", content: "Hi" }],
+      extra_body: { google: { thinking_config: { include_thoughts: true, thinking_level: "xhigh" } } },
+    });
+    // Without a level, Gemini thinks at its default and still summarizes.
+    expect(buildVertexRequest(body, { ...options, includeThoughts: true }).request.extra_body)
+      .toEqual({ google: { thinking_config: { include_thoughts: true } } });
   });
 
   test("asks for usage when streaming", () => {
@@ -128,6 +143,63 @@ describe("signatures of responses", () => {
     capture.delta({ content: "Hello " });
     capture.delta({ content: "world", extra_content: { google: { thought_signature: "x" } } });
     expect(capture.finish()).toEqual(new Map([[toolSignatureKey("call_1"), "t"], [textSignatureKey("Hello world"), "x"]]));
+  });
+
+  test("the answer text of a stream leaves out thought summaries", () => {
+    const deltas = [
+      { role: "assistant", content: "**Checking**\n\nIt factors as 7 × 13.\n\n", extra_content: { google: { thought: true } } },
+      { role: "assistant", content: "No, 91 is not prime." },
+      { role: "assistant", content: "", extra_content: { google: { thought_signature: "x" } } },
+    ];
+    for (const convert of [false, true]) {
+      const capture = new StreamingSignatureCapture();
+      for (const delta of deltas) capture.delta(convert ? responseDelta(delta) : delta);
+      expect(capture.finish()).toEqual(new Map([[textSignatureKey("No, 91 is not prime."), "x"]]));
+    }
+  });
+});
+
+describe("thought summaries", () => {
+  // As Vertex returns them, with include_thoughts and without a thought_tag_marker.
+  const thought = "**Counting the r's**\n\nI spell it out: s-t-r-a-w-b-e-r-r-y. That's three.\n\n ";
+
+  test("a complete message's <think> block becomes reasoning_content, and its signature is keyed by the answer", () => {
+    const message = responseMessage({
+      role: "assistant", content: `<think>\n${thought}\n</think>\n\nThere are 3.`,
+      extra_content: { google: { thought: true, thought_signature: "sig" } },
+    });
+    expect(message).toEqual({
+      role: "assistant", content: "There are 3.", reasoning_content: "**Counting the r's**\n\nI spell it out: s-t-r-a-w-b-e-r-r-y. That's three.",
+      extra_content: { google: { thought_signature: "sig" } },
+    });
+    expect(messageSignatures(message)).toEqual(new Map([[textSignatureKey("There are 3."), "sig"]]));
+  });
+
+  test("a tool call turn keeps its calls and has no answer text", () => {
+    const call = { id: "call_1", type: "function", function: { name: "record_answer", arguments: "{\"n\":40}" }, extra_content: { google: { thought_signature: "t" } } };
+    const message = responseMessage({ role: "assistant", content: "<think>\nI'll record 40.\n\n\n</think>\n\n", extra_content: { google: { thought: true } }, tool_calls: [call] });
+    expect(message).toEqual({ role: "assistant", content: null, reasoning_content: "I'll record 40.", tool_calls: [call] });
+  });
+
+  test("messages without thoughts are unchanged, also when the answer shows tags", () => {
+    const answer = { role: "assistant", content: "Wrap it in <think>…</think> tags.", extra_content: { google: { thought_signature: "s" } } };
+    expect(responseMessage(answer)).toEqual(answer);
+    expect(responseMessage({ content: null })).toEqual({ role: "assistant", content: null });
+  });
+
+  test("splitThoughts takes every <think> block out of the answer", () => {
+    expect(splitThoughts("<think>\nFirst\n</think>\n\nPart one. <think>\nSecond\n</think>\n\nPart two.")).toEqual({ reasoning: "First\n\nSecond", answer: "Part one. Part two." });
+    expect(splitThoughts("No thoughts.")).toEqual({ reasoning: "", answer: "No thoughts." });
+  });
+
+  test("a streamed thought becomes a reasoning_content delta; other deltas pass through", () => {
+    expect(responseDelta({ role: "assistant", content: thought, extra_content: { google: { thought: true } } }))
+      .toEqual({ role: "assistant", reasoning_content: thought });
+    expect(responseDelta({ role: "assistant", content: "", extra_content: { google: { thought: true, thought_signature: "s" } } }))
+      .toEqual({ role: "assistant", extra_content: { google: { thought_signature: "s" } } });
+    const answer = { role: "assistant", content: "There are 3." };
+    expect(responseDelta(answer)).toBe(answer);
+    expect(responseDelta(undefined)).toEqual({});
   });
 });
 
