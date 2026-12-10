@@ -15,7 +15,7 @@ helm search repo ai-gateway/ai-gateway
 The chart pins the public multi-platform image containing this release's application changes:
 
 ```text
-ghcr.io/ricsam/ai-gateway:sha-57fca8224d2d1ea76ef918bd1ea146793364f4c2
+ghcr.io/ricsam/ai-gateway:sha-20d549b70f50ffd59bdd362f9f6ff66a9f31c240
 ```
 
 Every image publish creates an immutable `sha-<full-commit-sha>` tag. Git tags pushed directly to GitHub are published with the same name. Override `image.tag` only to select another build; chart `appVersion` identifies its default application build.
@@ -43,6 +43,13 @@ kubectl -n ai-gateway exec -it deploy/ai-gateway-ai-gateway -- aigctl setup init
 ```
 
 Inside the container aigctl uses the pod's own database access, so anyone allowed to exec into the gateway's pods can administer it. See [Management CLI](https://github.com/ricsam/ai-gateway/blob/main/docs/administration/cli.mdx).
+
+## Upgrading to 0.1.24
+
+This release adds no database migration; upgrading from 0.1.22 or 0.1.23 needs no special steps. From 0.1.19 through 0.1.21, the pre-upgrade migration Job also applies the 0.1.22 migration `0009_vertex_ai`, described below, and the notes for earlier releases still apply.
+
+- **Gemini thought summaries.** Gemini models on Vertex AI with **Reasoning / effort** on now return summaries of their thinking in `reasoning_content` (`choices[0].delta.reasoning_content` when streaming, `choices[0].message.reasoning_content` otherwise), the field where clients such as opencode, Octomerge and the playground show Claude's reasoning. `content` holds only the answer (`null` for a tool-call turn without text). To get the summaries, the gateway sends the thinking level, at every effort, in Gemini's `thinking_config` with `include_thoughts` instead of in `reasoning_effort`, with which Vertex AI returns no thoughts. Other Vertex AI models still get `reasoning_effort`, and a client's own `extra_body` is still not forwarded. Gemini sometimes leaves short thinking without a summary. See [Gemini thought summaries](https://github.com/ricsam/ai-gateway/blob/main/docs/administration/vertex-ai.mdx#gemini-thought-summaries).
+- Billing is unchanged: Vertex AI bills the thinking tokens either way and doesn't bill the summaries. Nothing needs changing on upgrade, and conversations started before it continue: thought signatures are still stored and found by tool call and by answer text, and the answers of earlier releases hold no summaries.
 
 ## Upgrading to 0.1.23
 

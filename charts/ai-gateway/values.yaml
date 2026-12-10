@@ -1,7 +1,7 @@
 replicaCount: 1
 image:
   repository: ghcr.io/ricsam/ai-gateway
-  tag: sha-57fca8224d2d1ea76ef918bd1ea146793364f4c2
+  tag: sha-20d549b70f50ffd59bdd362f9f6ff66a9f31c240
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 nameOverride: ""
