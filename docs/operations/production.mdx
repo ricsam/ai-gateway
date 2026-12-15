@@ -12,6 +12,40 @@ description: "Health checks, backups, restore verification, security, and creden
 
 Readiness does not require AWS. Use the AWS connection test and a low-cost model request to verify the provider path.
 
+## Analytics aggregates
+
+The analytics charts and summaries read three TimescaleDB continuous aggregates of the credit ledger, `credit_events_5m`, `credit_events_1h` and `credit_events_1d`, which TimescaleDB's job scheduler refreshes in the background. Balances, `/v1/credits` and usage history read the ledger itself. The refresh policies have no start offset: each run refreshes every period that is still out of date, so after the scheduler was down, the first runs fill that time in. Until migration `0010_self_healing_credit_aggregates`, the policies refreshed only the last 30 minutes, 3 hours and 3 days, and the rest of a longer outage was never refreshed: charts showed no usage for it, and balance burn-downs, which add up the whole ledger before their range, were off in every range.
+
+TimescaleDB 2.19 does not restart a scheduler that stopped with an error until the database restarts (`timescaledb.bgw_scheduler_restart_time` is `-1`). Check that the gateway database has one, and that the refresh jobs ran on schedule:
+
+```sql
+SELECT count(*) FROM pg_stat_activity
+WHERE backend_type = 'TimescaleDB Background Worker Scheduler' AND datname = current_database();
+
+SELECT job_id, hypertable_name, last_successful_finish, next_start
+FROM timescaledb_information.job_stats ORDER BY job_id;
+```
+
+Without one, `SELECT _timescaledb_functions.start_background_workers();` starts it without a database restart.
+
+A balance burn-down that does not end at the user's balance, or days without usage that had some, mean a refresh is missing. For one user, the balance, the ledger and the daily aggregate agree to the cent when nothing is missing (replace `<user id>`):
+
+```sql
+SELECT (SELECT credit_balance FROM "user" WHERE id = '<user id>') AS balance,
+  (SELECT sum(credits_added - credits_consumed) FROM credit_events WHERE user_id = '<user id>') AS ledger,
+  (SELECT sum(credits_added - credits_consumed) FROM credit_events_1d WHERE user_id = '<user id>') AS daily_aggregate;
+```
+
+These statements refresh every out-of-date period of the three aggregates. They recompute only those periods and change no ledger rows or balances. Run each `CALL` on its own, outside a transaction:
+
+```sql
+CALL refresh_continuous_aggregate('credit_events_5m', NULL, now() - INTERVAL '1 minute');
+CALL refresh_continuous_aggregate('credit_events_1h', NULL, now() - INTERVAL '10 minutes');
+CALL refresh_continuous_aggregate('credit_events_1d', NULL, now() - INTERVAL '1 hour');
+```
+
+The chart limits the bundled database to 512 MiB of memory by default (`postgresqlResources`), which a query over the whole ledger of all users, such as one comparing every day of it with the aggregates, can exceed: PostgreSQL's out-of-memory recovery then drops every connection. Compare one user at a time, as above.
+
 ## Backups
 
 Back up TimescaleDB and `SETTINGS_ENCRYPTION_KEY` as one recovery unit. Retain `BETTER_AUTH_SECRET` if restored browser sessions should remain valid.
@@ -36,7 +70,7 @@ Test restore procedures regularly.
     Apply schema changes from the application version you are deploying.
   </Step>
   <Step title="Verify Timescale objects">
-    Check `timescaledb_information.hypertables`, all three credit-event continuous aggregates (with `materialized_only` false, so analytics include recent usage), aggregate refresh jobs, and the compression policy.
+    Check `timescaledb_information.hypertables`, all three credit-event continuous aggregates (with `materialized_only` false, so analytics include recent usage), their three refresh jobs (without a start offset, so they catch up after an outage, see [Analytics aggregates](#analytics-aggregates)), and the compression policy.
   </Step>
   <Step title="Test the application">
     Verify readiness, administrator login, model discovery, a low-cost completion, credit settlement, and analytics.

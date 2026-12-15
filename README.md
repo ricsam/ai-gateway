@@ -32,6 +32,8 @@ The analytics dashboards and `GET /management/v1/analytics/throughput` report th
 
 Analytics cover a rolling window (`timeRange`) or a custom one (`start` to `end`), for all users or for selected users and groups together (repeatable `userId` and `groupId`). The dashboards offer the same as **Custom range** and, on **Admin → Analytics**, the **People** filter. See [Custom windows](docs/administration/management-api.mdx#custom-windows) and [Analytics for users and groups](docs/administration/management-api.mdx#analytics-for-users-and-groups).
 
+The charts read TimescaleDB continuous aggregates of the credit ledger. Migration `0010_self_healing_credit_aggregates` removes the start offset of their refresh policies, so that each run refreshes every period that is still out of date: after TimescaleDB's job scheduler was down, the first runs fill in the outage. Before, the policies refreshed only the last 30 minutes, 3 hours and 3 days, and the rest of a longer outage stayed empty: charts showed no usage for it, and balance burn-downs were off in every range. See [Analytics aggregates](docs/operations/production.mdx#analytics-aggregates).
+
 ## Management CLI
 
 The container image includes `aigctl`, a command-line client for every management API operation. Inside the gateway container it works on the gateway's database directly, so cluster operators manage the gateway with `kubectl exec` and no management key; changes are audited as `cli aigctl@<pod>`:
@@ -137,7 +139,7 @@ The default image is pinned for reproducible deployments; set `image.tag=sha-<fu
 
 ### Backups and recovery
 
-Back up TimescaleDB and `SETTINGS_ENCRYPTION_KEY` together. Restore them as a pair and retain `BETTER_AUTH_SECRET` if existing sessions should remain valid. Use Timescale-aware logical backups (`pg_dump`/`pg_restore` with the extension installed at the same compatible version) or a storage/database snapshot that includes extension catalogs. Restore into an empty database, install TimescaleDB first, restore, then run migrations and verify `timescaledb_information.hypertables`, all three `credit_events_*` continuous aggregates (real-time, with `materialized_only` false), refresh jobs, and the compression policy. Test restores regularly; do not reset by dropping extension-owned views individually.
+Back up TimescaleDB and `SETTINGS_ENCRYPTION_KEY` together. Restore them as a pair and retain `BETTER_AUTH_SECRET` if existing sessions should remain valid. Use Timescale-aware logical backups (`pg_dump`/`pg_restore` with the extension installed at the same compatible version) or a storage/database snapshot that includes extension catalogs. Restore into an empty database, install TimescaleDB first, restore, then run migrations and verify `timescaledb_information.hypertables`, all three `credit_events_*` continuous aggregates (real-time, with `materialized_only` false), their refresh jobs (without a start offset), and the compression policy. Test restores regularly; do not reset by dropping extension-owned views individually.
 
 With cluster access, recover a local administrator from inside the gateway container (aigctl asks for the password):
 

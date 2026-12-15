@@ -42,6 +42,10 @@ async function verifyFresh() {
     await assertFoundation(pool);
     const materializedOnly = await pool.query("SELECT view_name FROM timescaledb_information.continuous_aggregates WHERE view_name LIKE 'credit_events_%' AND materialized_only");
     if (materializedOnly.rowCount) throw new Error(`Continuous aggregates must use real-time aggregation: ${materializedOnly.rows.map((row) => row.view_name).join(", ")}`);
+    process.env.DATABASE_URL = databaseUrl(names.fresh);
+    const analytics = await import(`../backend/analytics-service.ts?verify=${suffix}`);
+    // First, while nothing else has refreshed the aggregates.
+    await verifyRefreshAfterSchedulerOutage(pool, analytics);
     await pool.query(`
       INSERT INTO "user" (id, username, name, email, email_verified, created_at, updated_at, credit_balance, default_monthly_credits)
       VALUES ('verify-user', 'verify', 'Verify', 'verify@example.test', true, now(), now(), 9.5, 10);
@@ -53,8 +57,6 @@ async function verifyFresh() {
     if (Number(aggregate.rows[0]?.consumed) !== 0.5) throw new Error("Continuous aggregate did not preserve usage values");
 
     // Execute every restored analytics query family against real sparse data.
-    process.env.DATABASE_URL = databaseUrl(names.fresh);
-    const analytics = await import(`../backend/analytics-service.ts?verify=${suffix}`);
     const results = await Promise.all([
       analytics.getCreditsConsumed("hour", "5m", { userIds: ["verify-user"] }),
       analytics.getBalanceBurndown("hour", "5m", { userIds: ["verify-user"] }),
@@ -98,6 +100,72 @@ async function verifyFresh() {
   } finally {
     await pool.end();
   }
+}
+
+/**
+ * The aggregates must catch up after TimescaleDB's job scheduler was down.
+ * Nothing refreshes them meanwhile, and when it is back each refresh policy
+ * runs once. A policy that refreshes only a recent window, as 0001's did (30
+ * minutes, 3 hours, 3 days), materializes the usage in that window and moves
+ * the aggregate's watermark past the rest of the outage without materializing
+ * it: analytics read that time as empty from then on. Balance burn-downs add
+ * up the whole ledger before their window, so they were off in every window,
+ * also in Last 60 minutes long after the outage.
+ */
+async function verifyRefreshAfterSchedulerOutage(pool: Pool, analytics: any) {
+  const { rows: policies } = await pool.query(`
+    SELECT j.job_id, a.view_name, j.config->>'start_offset' AS start_offset
+    FROM timescaledb_information.jobs j
+      JOIN timescaledb_information.continuous_aggregates a
+        ON a.materialization_hypertable_schema = j.hypertable_schema AND a.materialization_hypertable_name = j.hypertable_name
+    WHERE j.proc_name = 'policy_refresh_continuous_aggregate' AND a.view_name LIKE 'credit_events_%'
+    ORDER BY a.view_name`);
+  if (policies.length !== 3) throw new Error(`Expected a refresh policy for each credit aggregate, found: ${policies.map((policy) => policy.view_name).join(", ")}`);
+  // The scheduler is down: the policies run only when called below.
+  for (const policy of policies) await pool.query("SELECT alter_job($1, scheduled => false)", [policy.job_id]);
+  await pool.query(`
+    INSERT INTO "user" (id, username, name, email, email_verified, created_at, updated_at, credit_balance, default_monthly_credits)
+    VALUES ('outage-user', 'outage', 'Outage', 'outage@example.test', true, now(), now(), 32.5, 30);
+    INSERT INTO credit_events (id, time, request_id, user_id, model, source, type, credits_added, credits_consumed)
+    VALUES ('outage-before', now() - interval '21 days', 'outage-before', 'outage-user', NULL, 'admin', 'admin_adjustment', 10, 0);
+  `);
+  // Until 20 days ago the policies ran, so the aggregates are materialized up to then.
+  for (const policy of policies) await pool.query(`CALL refresh_continuous_aggregate('${policy.view_name}', NULL, now() - interval '20 days')`);
+  // While the scheduler is down: usage, a monthly reset to 30 and more usage before Last 7 days,
+  // then top-ups inside each policy's window (2 days, 2 hours and 15 minutes ago), which
+  // move the watermarks when the policies run. Top-ups are not usage, so the usage
+  // summaries of the checks after this one don't count them.
+  await pool.query(`
+    INSERT INTO credit_events (id, time, request_id, user_id, model, source, type, credits_added, credits_consumed) VALUES
+      ('outage-usage', now() - interval '12 days', 'outage-usage', 'outage-user', 'outage-model', 'api', 'usage', 0, 8.5),
+      ('outage-reset', now() - interval '10 days', 'outage-reset', 'outage-user', NULL, 'system', 'monthly_reset', 28.5, 0),
+      ('outage-later', now() - interval '9 days', 'outage-later', 'outage-user', 'outage-model', 'api', 'usage', 0, 0.5),
+      ('outage-days', now() - interval '2 days', 'outage-days', 'outage-user', NULL, 'admin', 'admin_adjustment', 1, 0),
+      ('outage-hours', now() - interval '2 hours', 'outage-hours', 'outage-user', NULL, 'admin', 'admin_adjustment', 1, 0),
+      ('outage-minutes', now() - interval '15 minutes', 'outage-minutes', 'outage-user', NULL, 'admin', 'admin_adjustment', 1, 0);
+  `);
+  // The scheduler is back: each policy runs once.
+  for (const policy of policies) await pool.query(`CALL run_job(${Number(policy.job_id)})`);
+  const totals = await Promise.all(policies.map(async (policy) => {
+    const { rows } = await pool.query(`SELECT COALESCE(SUM(credits_added - credits_consumed), 0)::float8 AS value FROM ${policy.view_name} WHERE user_id = 'outage-user'`);
+    return { view: policy.view_name, value: rows[0]?.value };
+  }));
+  const incomplete = totals.filter((total) => total.value !== 32.5);
+  if (incomplete.length)
+    throw new Error(`After a scheduler outage, the ledger adds up to 32.5, but ${incomplete.map((total) => `${total.view} to ${total.value}`).join(", ")}: refresh policies left part of the outage unmaterialized`);
+  const scope = { userIds: ["outage-user"] };
+  for (const [range, bucket] of [["hour", "5m"], ["day", "1h"], ["week", "1d"], ["month", "1d"]] as const) {
+    const burndown = await analytics.getBalanceBurndown(range, bucket, scope);
+    if (burndown.data.at(-1)?.balance !== 32.5 || burndown.currentBalance !== 32.5)
+      throw new Error(`After a scheduler outage, the ${range} burndown ends at ${burndown.data.at(-1)?.balance} (current balance ${burndown.currentBalance}), expected the balance, 32.5`);
+  }
+  const month = await analytics.getCreditsConsumed("month", "1d", scope) as { consumed: number }[];
+  const used = month.reduce((total, point) => total + point.consumed, 0);
+  if (used !== 9) throw new Error(`After a scheduler outage, Last 30 days shows ${used} credits used, expected 9`);
+  // A longer outage than any start offset would leave a gap again.
+  const bounded = policies.filter((policy) => policy.start_offset !== null);
+  if (bounded.length) throw new Error(`Refresh policies must not have a start offset: ${bounded.map((policy) => `${policy.view_name} (${policy.start_offset})`).join(", ")}`);
+  for (const policy of policies) await pool.query("SELECT alter_job($1, scheduled => true)", [policy.job_id]);
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;

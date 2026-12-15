@@ -71,6 +71,13 @@
       "when": 1796830202140,
       "tag": "0009_vertex_ai",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1797330792466,
+      "tag": "0010_self_healing_credit_aggregates",
+      "breakpoints": true
     }
   ]
 }
