@@ -15,7 +15,7 @@ helm search repo ai-gateway/ai-gateway
 The chart pins the public multi-platform image containing this release's application changes:
 
 ```text
-ghcr.io/ricsam/ai-gateway:sha-651cb330e1ac61af178d64020db2c96d0693c3c1
+ghcr.io/ricsam/ai-gateway:sha-490d787548fa240ebe55052fd976b8df5be9c1c2
 ```
 
 Every image publish creates an immutable `sha-<full-commit-sha>` tag. Git tags pushed directly to GitHub are published with the same name. Override `image.tag` only to select another build; chart `appVersion` identifies its default application build.
@@ -43,6 +43,14 @@ kubectl -n ai-gateway exec -it deploy/ai-gateway-ai-gateway -- aigctl setup init
 ```
 
 Inside the container aigctl uses the pod's own database access, so anyone allowed to exec into the gateway's pods can administer it. See [Management CLI](https://github.com/ricsam/ai-gateway/blob/main/docs/administration/cli.mdx).
+
+## Upgrading to 0.1.26
+
+This release adds no database migration and no settings; upgrading from 0.1.25 needs no special steps. From 0.1.22 through 0.1.24, the pre-upgrade migration Job also applies the 0.1.25 migration `0010_self_healing_credit_aggregates`, and from 0.1.19 through 0.1.21 the 0.1.22 migration `0009_vertex_ai` too, both described below, and the notes for earlier releases still apply.
+
+- **The gateway keeps running when PostgreSQL drops its connections.** In earlier releases, a dropped database connection ended the gateway's process, and Kubernetes restarted its container. PostgreSQL drops connections whenever it restarts, for example when the bundled database's pod is replaced, when it recovers from a backend that crashed, such as one killed for running out of memory, and when a connection is terminated (`pg_terminate_backend`, `idle_session_timeout`, a proxy). Now the pods keep running: `/healthz` still answers, `/readyz` answers `503` until the database accepts queries again, so the pods leave the Service meanwhile, and later queries open new connections. Requests that need the database fail until it is back. See [Health endpoints](https://github.com/ricsam/ai-gateway/blob/main/docs/operations/production.mdx#health-endpoints).
+- **New log line.** Each dropped connection logs `[db] Database connection lost:` with the reason, such as `terminating connection due to administrator command (57P01)`.
+- **Earlier crash logs may hold the database password.** The crash output of earlier releases printed the database client, including the password from `DATABASE_URL`. If the gateway's pods restarted when PostgreSQL did, their earlier logs (`kubectl logs --previous`, and any log store they were shipped to) may contain it: delete those logs or rotate the password.
 
 ## Upgrading to 0.1.25
 
