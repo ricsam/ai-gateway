@@ -2,6 +2,23 @@ apiVersion: v1
 entries:
   ai-gateway:
   - apiVersion: v2
+    appVersion: sha-651cb330e1ac61af178d64020db2c96d0693c3c1
+    created: "2026-12-15T11:22:39.054267811Z"
+    description: Runtime-brandable OpenAI-compatible AI gateway for AWS Bedrock and
+      Google Vertex AI
+    digest: 0d8528b909d57833e49b53cc77dd29b5830f0194d40be77d2637c20af910ea38
+    home: https://github.com/ricsam/ai-gateway
+    maintainers:
+    - name: ricsam
+      url: https://github.com/ricsam
+    name: ai-gateway
+    sources:
+    - https://github.com/ricsam/ai-gateway
+    type: application
+    urls:
+    - ai-gateway-0.1.25.tgz
+    version: 0.1.25
+  - apiVersion: v2
     appVersion: sha-20d549b70f50ffd59bdd362f9f6ff66a9f31c240
     created: "2026-12-10T10:50:23.5733567Z"
     description: Runtime-brandable OpenAI-compatible AI gateway for AWS Bedrock and
@@ -404,4 +421,4 @@ entries:
     urls:
     - https://ricsam.github.io/ai-gateway/ai-gateway-0.1.0.tgz
     version: 0.1.0
-generated: "2026-12-10T10:50:23.573510664Z"
+generated: "2026-12-15T11:22:39.054362906Z"
