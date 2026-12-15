@@ -12,6 +12,8 @@ description: "Health checks, backups, restore verification, security, and creden
 
 Readiness does not require AWS. Use the AWS connection test and a low-cost model request to verify the provider path.
 
+When PostgreSQL drops the gateway's connections, as it does when it restarts, fails over or recovers from running out of memory, the gateway keeps running: `/healthz` still answers, `/readyz` answers `503` until the database accepts queries again, and requests that need the database fail until then. Later queries open new connections. The log has a `[db] Database connection lost:` line with the reason, such as PostgreSQL's message and error code, for each connection that was dropped.
+
 ## Analytics aggregates
 
 The analytics charts and summaries read three TimescaleDB continuous aggregates of the credit ledger, `credit_events_5m`, `credit_events_1h` and `credit_events_1d`, which TimescaleDB's job scheduler refreshes in the background. Balances, `/v1/credits` and usage history read the ledger itself. The refresh policies have no start offset: each run refreshes every period that is still out of date, so after the scheduler was down, the first runs fill that time in. Until migration `0010_self_healing_credit_aggregates`, the policies refreshed only the last 30 minutes, 3 hours and 3 days, and the rest of a longer outage was never refreshed: charts showed no usage for it, and balance burn-downs, which add up the whole ledger before their range, were off in every range.
