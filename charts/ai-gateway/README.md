@@ -15,7 +15,7 @@ helm search repo ai-gateway/ai-gateway
 The chart pins the public multi-platform image containing this release's application changes:
 
 ```text
-ghcr.io/ricsam/ai-gateway:sha-20d549b70f50ffd59bdd362f9f6ff66a9f31c240
+ghcr.io/ricsam/ai-gateway:sha-651cb330e1ac61af178d64020db2c96d0693c3c1
 ```
 
 Every image publish creates an immutable `sha-<full-commit-sha>` tag. Git tags pushed directly to GitHub are published with the same name. Override `image.tag` only to select another build; chart `appVersion` identifies its default application build.
@@ -43,6 +43,14 @@ kubectl -n ai-gateway exec -it deploy/ai-gateway-ai-gateway -- aigctl setup init
 ```
 
 Inside the container aigctl uses the pod's own database access, so anyone allowed to exec into the gateway's pods can administer it. See [Management CLI](https://github.com/ricsam/ai-gateway/blob/main/docs/administration/cli.mdx).
+
+## Upgrading to 0.1.25
+
+This release adds migration `0010_self_healing_credit_aggregates`, which the pre-upgrade migration Job applies before the new application starts. It replaces the refresh policies of the three analytics aggregates, `credit_events_5m`, `credit_events_1h` and `credit_events_1d`, with policies without a start offset that keep the end offsets and schedules. It needs no backfill and changes no tables, ledger rows or balances. If a policy job starts at that moment, the two deadlock in TimescaleDB, and the migration tries again. Upgrading from 0.1.22 through 0.1.24 needs no other steps. From 0.1.19 through 0.1.21, the pre-upgrade migration Job also applies the 0.1.22 migration `0009_vertex_ai`, described below, and the notes for earlier releases still apply. The migration changes only the refresh policies, so an earlier application image still runs against the upgraded database, and the new policies stay.
+
+- **Analytics catch up after TimescaleDB's job scheduler was down.** The analytics charts and summaries read the three aggregates, which TimescaleDB's job scheduler refreshes in the background. The policies of earlier releases refreshed only the last 30 minutes, 3 hours and 3 days, so when the scheduler had been down for longer, the rest of the outage was never refreshed: charts showed no usage for that time, and balance burn-downs, which add up the whole ledger before their range, were off in every range. Balances, the ledger, `/v1/credits` and usage history were right. Each run now refreshes every period that is still out of date, however old, and doesn't recompute the periods that are up to date.
+- **The upgrade fills in earlier outages.** The new policies first run right after the migration and fill in what earlier outages left out, with no manual step. Where a lot is missing, those first runs take longer; later runs cost what they did.
+- **Check the scheduler.** Nothing is refreshed while the scheduler is down, and TimescaleDB 2.19, the chart's bundled database, doesn't restart a scheduler that stopped with an error until the database restarts. See [Analytics aggregates](https://github.com/ricsam/ai-gateway/blob/main/docs/operations/production.mdx#analytics-aggregates) for how to check the scheduler and one account's aggregates, start the scheduler without a restart, and refresh the aggregates by hand.
 
 ## Upgrading to 0.1.24
 
