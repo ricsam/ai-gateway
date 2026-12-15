@@ -19,6 +19,9 @@ async function tick(now = new Date()): Promise<void> {
 }
 
 export function startMonthlyCreditResetScheduler() {
-  void tick(); const interval = setInterval(() => void tick(), CHECK_INTERVAL_MS);
+  // A check that fails, such as while the database is unreachable, is tried again a minute later; an
+  // unhandled rejection would end the process.
+  const run = () => void tick().catch((error: unknown) => console.error("[scheduler] Monthly credit reset check failed:", error instanceof Error ? error.message : error));
+  run(); const interval = setInterval(run, CHECK_INTERVAL_MS);
   return { stop() { clearInterval(interval); } };
 }
