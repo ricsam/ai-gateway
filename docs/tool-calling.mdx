@@ -110,4 +110,4 @@ Execute the function in your application, then send the assistant message and a 
 
 ## Streaming tools
 
-Streaming chunks build each call incrementally in `choices[0].delta.tool_calls`. Concatenate `function.arguments` fragments for each tool-call index before parsing the final JSON. A completed tool request uses `finish_reason: "tool_calls"`.
+Streaming chunks build each call incrementally in `choices[0].delta.tool_calls`. Concatenate `function.arguments` fragments for each tool-call index before parsing the final JSON. A completed tool request uses `finish_reason: "tool_calls"`. Never run the calls of a response that ends with `content_filter`: a safety check refused it, even if a call was already complete. See [Refusals](/docs/chat-completions#refusals).

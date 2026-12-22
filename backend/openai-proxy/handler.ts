@@ -28,6 +28,7 @@ import { getRemoteImageUrlsEnabled } from "../config-service";
 import { isReasoningEffort, resolveReasoningProfile } from "@/shared/reasoning";
 import { transformRequest } from "./transform/request";
 import { transformResponse } from "./transform/response";
+import { bedrockRefusal, finishChoices, withStopDetails } from "./transform/refusal";
 import { transformUsage, settledUsage } from "./transform/usage";
 import { applyReasoning, ReasoningConfigError } from "./transform/reasoning";
 import { captureConverseReasoning, isReplayRejection, StreamingReasoningCapture } from "./transform/reasoning-replay";
@@ -48,7 +49,7 @@ import type { OpenAIChatCompletionChunk, OpenAIToolCallDelta, OpenAIChatCompleti
 import { generateChatCompletionId, unixTimestamp, mapStopReason } from "./transform/utils";
 import { getBedrockClient } from "../bedrock";
 import { isControllerClosedError } from "../stream-utils";
-import { errorResponse, logUpstreamError, playgroundCreditUsage, STREAM_INTERRUPTED_MESSAGE, type MappedUpstreamError } from "./responses";
+import { errorResponse, logAbnormalStopReason, logUpstreamError, playgroundCreditUsage, STREAM_INTERRUPTED_MESSAGE, type MappedUpstreamError } from "./responses";
 import { handleVertexChatCompletion } from "./vertex";
 import {
   describeError,
@@ -91,15 +92,6 @@ async function sendWithReplayFallback<T>(attempt: BedrockAttempt, send: (input: 
     noteReplayRejection(attempt.replay, error);
     return { response: await send(attempt.fallback), replayUsed: false };
   }
-}
-
-/**
- * Warn when a response ended for a reason other than finishing its turn or
- * calling a tool, such as a content filter, guardrail or output limit.
- */
-function logAbnormalStopReason(reason: string | undefined, modelId: string, requestId: string, streaming: boolean): void {
-  if (!reason || reason === "end_turn" || reason === "tool_use" || reason === "stop_sequence") return;
-  console.warn(`[OpenAI Proxy] Stop reason: request=${requestId} model=${modelId} stream=${streaming} stop=${reason}`);
 }
 
 /** The OpenAI status, type and code of each Bedrock exception a client can act on. */
@@ -330,7 +322,9 @@ export async function handleOpenAIProxy(
     }
   }
 
-  // 6. Send Claude's earlier reasoning back in the turns that produced it.
+  // 6. Ask Bedrock to say why, if Claude refuses, and send Claude's earlier
+  // reasoning back in the turns that produced it.
+  bedrockRequest = withStopDetails(bedrockRequest, model);
   const replay = await prepareReasoningReplay({ request: bedrockRequest, model, userId, requestId });
   let attempt: BedrockAttempt = { request: replay?.request ?? bedrockRequest, fallback: replay?.fallback ?? null, replay };
 
@@ -383,8 +377,6 @@ async function handleNonStreamingRequest(
     (input) => bedrockClient.send(new ConverseCommand(input)),
   );
 
-  logAbnormalStopReason(response.stopReason, model.modelId, requestId, false);
-
   // Extract token usage
   const inputTokens = response.usage?.inputTokens ?? 0;
   const outputTokens = response.usage?.outputTokens ?? 0;
@@ -393,13 +385,17 @@ async function handleNonStreamingRequest(
   const cacheUsage = extractConverseCacheUsage(response.usage);
 
   const openaiResponse = transformResponse(response, requestedModel, requestId);
+  const { message, stop_details: refusal } = openaiResponse.choices[0]!;
+  logAbnormalStopReason(response.stopReason, model.modelId, requestId, false, refusal);
 
   // Store the reasoning before responding, so the client's next request finds it.
-  const storedReasoning = attempt.replay
+  // A refused turn must not be sent back, so its reasoning is not stored.
+  const startsNewChain = attempt.replay !== null && reportInputTransformations(attempt.replay, response.additionalModelResponseFields);
+  const storedReasoning = attempt.replay && !refusal
     ? storeReasoning(
       attempt.replay,
-      () => captureConverseReasoning(response.output?.message?.content ?? [], openaiResponse.choices[0]!.message),
-      { replayUsed, startsNewChain: reportInputTransformations(attempt.replay, response.additionalModelResponseFields) },
+      () => captureConverseReasoning(response.output?.message?.content ?? [], message),
+      { replayUsed, startsNewChain },
     )
     : Promise.resolve();
 
@@ -819,31 +815,26 @@ async function handleStreamingRequest(
           if (event.messageStop) {
             messageStopReceived = true;
             stopReason = event.messageStop.stopReason;
-            logAbnormalStopReason(stopReason, model.modelId, requestId, true);
-            const finishReason = mapStopReason(event.messageStop.stopReason);
+            const additionalFields = event.messageStop.additionalModelResponseFields;
+            const refusal = bedrockRefusal(stopReason, additionalFields);
+            logAbnormalStopReason(stopReason, model.modelId, requestId, true, refusal?.details);
             // Every content block is complete: store the reasoning while the stream
             // finishes, so it is saved before the client can send its next request.
+            // A refused turn must not be sent back, so its reasoning is not stored.
             if (attempt.replay && reasoningCapture) {
               const capture = reasoningCapture;
-              storedReasoning = storeReasoning(attempt.replay, () => capture.finish(), {
-                replayUsed,
-                startsNewChain: reportInputTransformations(attempt.replay, event.messageStop.additionalModelResponseFields),
-              });
+              const startsNewChain = reportInputTransformations(attempt.replay, additionalFields);
+              if (!refusal) storedReasoning = storeReasoning(attempt.replay, () => capture.finish(), { replayUsed, startsNewChain });
               reasoningCapture = null;
             }
             
-            const enqueued = sendChunk({
+            const enqueued = finishChoices(mapStopReason(stopReason), refusal).every((choice) => sendChunk({
               id,
               object: "chat.completion.chunk",
               created,
               model: requestedModel,
-              choices: [{
-                index: 0,
-                delta: {},
-                finish_reason: finishReason,
-                logprobs: null,
-              }],
-            });
+              choices: [choice],
+            }));
             if (!enqueued) {
               break;
             }

@@ -59,4 +59,52 @@ describe("Bedrock to OpenAI response transformation", () => {
       reasoning_content: "Consider the parity of both numbers.",
     });
   });
+
+  describe("refusals", () => {
+    const details = { type: "refusal", category: "cyber", explanation: "This request was declined because it could enable cyber harm." };
+    const choices = (content: unknown[], stopReason: string, additionalModelResponseFields?: unknown) =>
+      transformResponse(asBedrockResponse({
+        output: { message: { role: "assistant", content } },
+        stopReason,
+        additionalModelResponseFields,
+        usage: { inputTokens: 12, outputTokens: 7, totalTokens: 19 },
+      }), "bedrock-model").choices;
+
+    test("before any output, after partial text, and after a complete tool call, which is left out", () => {
+      const toolUse = { toolUse: { toolUseId: "call-1", name: "weather", input: { city: "Stockholm" } } };
+      const reasoning = { reasoningContent: { reasoningText: { text: "Consider the request.", signature: "sig" } } };
+      const cases: Array<[unknown[], string | null]> = [
+        [[], null],
+        [[{ text: "First, " }], "First, "],
+        [[toolUse], null],
+        [[reasoning, { text: "Checking" }, toolUse], "Checking"],
+      ];
+      for (const [content, text] of cases) {
+        expect(choices(content, "content_filtered", { stop_details: details })).toEqual([{
+          index: 0,
+          message: { role: "assistant", content: text, refusal: details.explanation },
+          finish_reason: "content_filter",
+          logprobs: null,
+          stop_details: details as never,
+        }]);
+      }
+    });
+
+    test("without details, and by the customer's own guardrail", () => {
+      expect(choices([], "content_filtered")).toEqual([{
+        index: 0,
+        message: { role: "assistant", content: null, refusal: "The model provider's safety check stopped this response." },
+        finish_reason: "content_filter",
+        logprobs: null,
+        stop_details: { type: "refusal", category: null, explanation: null },
+      }]);
+      expect(choices([{ text: "Sorry, this topic is blocked." }], "guardrail_intervened")).toEqual([{
+        index: 0,
+        message: { role: "assistant", content: "Sorry, this topic is blocked.", refusal: "An Amazon Bedrock guardrail stopped this response." },
+        finish_reason: "content_filter",
+        logprobs: null,
+        stop_details: { type: "refusal", category: "guardrail", explanation: null },
+      }]);
+    });
+  });
 });

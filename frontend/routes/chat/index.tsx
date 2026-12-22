@@ -11,7 +11,7 @@ import { AppShell } from "../../ui/app-shell";
 import { MessageResponse } from "../../ui/components/message";
 
 type Attachment = { id: string; name: string; dataUrl: string };
-type ChatMessage = { role: "user" | "assistant"; content: string; images?: Attachment[]; reasoning?: string };
+type ChatMessage = { role: "user" | "assistant"; content: string; images?: Attachment[]; reasoning?: string; refusal?: string };
 type Usage = { prompt_tokens: number; completion_tokens: number; total_tokens: number };
 type CreditUsage = { actual_cost: number; credits_charged: number; balance_after: number; partially_charged: boolean };
 
@@ -122,12 +122,14 @@ function Playground() {
         for (const frame of frames) {
           const dataLine = frame.split("\n").find((line) => line.startsWith("data: "));
           if (!dataLine || dataLine === "data: [DONE]") continue;
-          const chunk = JSON.parse(dataLine.slice(6)) as { error?: { message?: string }; choices?: Array<{ delta?: { content?: string; reasoning_content?: string } }>; usage?: Usage; credit_usage?: CreditUsage };
+          const chunk = JSON.parse(dataLine.slice(6)) as { error?: { message?: string }; choices?: Array<{ delta?: { content?: string; reasoning_content?: string; refusal?: string } }>; usage?: Usage; credit_usage?: CreditUsage };
           // A response the upstream cut off ends with an error event instead of [DONE].
           if (chunk.error) throw new Error(chunk.error.message ?? "The response ended before it was complete");
           const text = chunk.choices?.[0]?.delta?.content;
           const reasoning = chunk.choices?.[0]?.delta?.reasoning_content;
-          if (text || reasoning) setMessages((current) => current.map((entry, index) => index === current.length - 1 ? { ...entry, content: entry.content + (text ?? ""), reasoning: (entry.reasoning ?? "") + (reasoning ?? "") } : entry));
+          // Why a safety check stopped the response; text before it stays.
+          const refusal = chunk.choices?.[0]?.delta?.refusal;
+          if (text || reasoning || refusal) setMessages((current) => current.map((entry, index) => index === current.length - 1 ? { ...entry, content: entry.content + (text ?? ""), reasoning: (entry.reasoning ?? "") + (reasoning ?? ""), refusal: (entry.refusal ?? "") + (refusal ?? "") } : entry));
           if (chunk.usage) setUsage(chunk.usage);
           if (chunk.credit_usage) setCreditUsage(chunk.credit_usage);
         }
@@ -166,7 +168,7 @@ function Playground() {
         <section className="flex-1 rounded-xl border bg-card overflow-hidden flex flex-col min-h-[520px]">
           <div className="flex-1 overflow-y-auto p-5 md:p-8 space-y-6">
             {!messages.length && <div className="h-full grid place-items-center text-center text-muted-foreground"><div><p className="font-medium text-foreground">Ready to test</p><p className="text-sm">Messages and images stay in this browser tab and are not saved.</p></div></div>}
-            {messages.map((message, index) => <div key={index} className={message.role === "user" ? "ml-auto max-w-[80%] rounded-2xl bg-primary text-primary-foreground px-4 py-3" : "max-w-[90%] prose dark:prose-invert"}>{message.role === "assistant" ? <div>{message.reasoning && <details className="mb-3 rounded-lg border bg-muted/30 p-3 text-sm" open={streaming && index === messages.length - 1}><summary className="cursor-pointer font-medium">Reasoning</summary><div className="mt-2 text-muted-foreground"><MessageResponse>{message.reasoning}</MessageResponse></div></details>}<MessageResponse>{message.content || (streaming ? "Thinking..." : "No response")}</MessageResponse></div> : <div className="space-y-2">{message.images?.length ? <div className="flex flex-wrap gap-2">{message.images.map((image) => <img key={image.id} src={image.dataUrl} alt={image.name} className="max-h-40 max-w-full rounded-lg border border-primary-foreground/20 object-contain" />)}</div> : null}{message.content && <p className="whitespace-pre-wrap">{message.content}</p>}</div>}</div>)}
+            {messages.map((message, index) => <div key={index} className={message.role === "user" ? "ml-auto max-w-[80%] rounded-2xl bg-primary text-primary-foreground px-4 py-3" : "max-w-[90%] prose dark:prose-invert"}>{message.role === "assistant" ? <div>{message.reasoning && <details className="mb-3 rounded-lg border bg-muted/30 p-3 text-sm" open={streaming && index === messages.length - 1}><summary className="cursor-pointer font-medium">Reasoning</summary><div className="mt-2 text-muted-foreground"><MessageResponse>{message.reasoning}</MessageResponse></div></details>}{(message.content || !message.refusal) && <MessageResponse>{message.content || (streaming ? "Thinking..." : "No response")}</MessageResponse>}{message.refusal && <p className="text-sm text-destructive not-first:mt-2">{message.refusal}</p>}</div> : <div className="space-y-2">{message.images?.length ? <div className="flex flex-wrap gap-2">{message.images.map((image) => <img key={image.id} src={image.dataUrl} alt={image.name} className="max-h-40 max-w-full rounded-lg border border-primary-foreground/20 object-contain" />)}</div> : null}{message.content && <p className="whitespace-pre-wrap">{message.content}</p>}</div>}</div>)}
           </div>
           <div
             className={`border-t p-4 space-y-3 ${dragging ? "bg-primary/5 outline-2 outline-dashed outline-primary -outline-offset-4" : ""}`}

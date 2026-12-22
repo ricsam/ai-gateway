@@ -4,8 +4,8 @@
  * endpoint. Authentication, credit admission, the output limit and image
  * downloads happen in the handler before this; here the request is built,
  * sent, billed and returned, Gemini's thought summaries are returned as
- * `reasoning_content`, and its thought signatures are stored and put back
- * (see transform/vertex.ts).
+ * `reasoning_content`, its blocked answers as refusals, and its thought
+ * signatures are stored and put back (see transform/vertex.ts).
  */
 import { validateAliasSettings } from "../../shared/alias-options";
 import { isReasoningEffort, resolveEffortLevel, resolveReasoningProfile } from "../../shared/reasoning";
@@ -20,12 +20,13 @@ import {
   getVertexTarget, sendVertexChatCompletion, VertexApiError, VertexNotConfiguredError, VertexUnavailableError, vertexModelName,
 } from "../vertex";
 import type { ResolvedImage } from "./images";
-import { errorResponse, logUpstreamError, playgroundCreditUsage, STREAM_INTERRUPTED_MESSAGE, type MappedUpstreamError } from "./responses";
+import { errorResponse, logAbnormalStopReason, logUpstreamError, playgroundCreditUsage, STREAM_INTERRUPTED_MESSAGE, type MappedUpstreamError } from "./responses";
+import { googleRefusal, refusedMessage } from "./transform/refusal";
 import type { OpenAIChatCompletionRequest, OpenAIError, OpenAIUsage } from "./transform/types";
 import { settledUsage } from "./transform/usage";
 import { unixTimestamp } from "./transform/utils";
 import {
-  buildVertexRequest, finishReason, messageSignatures, responseDelta, responseMessage, signatureLookupKeys, sseData, StreamingSignatureCapture,
+  buildVertexRequest, finishReason, messageSignatures, responseMessage, signatureLookupKeys, sseData, StreamingChoices, StreamingSignatureCapture,
   vertexUsage, type BilledUsage, type VertexUsage,
 } from "./transform/vertex";
 
@@ -199,22 +200,29 @@ async function completeResponse(params: VertexChatParams, raw: unknown): Promise
   const value = isObject(raw) ? raw : {};
   const choices = Array.isArray(value.choices) ? value.choices.filter(isObject) : [];
   const { usage, billed } = vertexUsage(value.usage as VertexUsage | undefined, model.cacheReadPricePerMTok !== null);
-  const messages = choices.map((choice) => responseMessage(choice.message));
+  const converted = choices.map((choice, index) => {
+    const message = responseMessage(choice.message);
+    const refusal = googleRefusal(choice.finish_reason, message.refusal);
+    return {
+      index: typeof choice.index === "number" ? choice.index : index,
+      message: refusal ? refusedMessage(message.content, refusal) : message,
+      finish_reason: finishReason(choice.finish_reason) ?? "stop",
+      logprobs: null,
+      ...(refusal && { stop_details: refusal.details }),
+    };
+  });
+  const refusal = converted[0]?.stop_details;
+  if (refusal) logAbnormalStopReason("content_filter", model.modelId, requestId, false, refusal);
   const result: Json = {
     id: requestId,
     object: "chat.completion",
     created: typeof value.created === "number" ? value.created : unixTimestamp(),
     model: body.model,
-    choices: choices.map((choice, index) => ({
-      index: typeof choice.index === "number" ? choice.index : index,
-      message: messages[index],
-      finish_reason: finishReason(choice.finish_reason) ?? "stop",
-      logprobs: null,
-    })),
+    choices: converted,
     usage,
   };
-  // Keyed by the answer as the client sends it back: without the thought summaries.
-  const stored = storeSignatures(principal, model, messageSignatures(messages[0]), requestId);
+  // Keyed by the answer as the client sends it back: without the thought summaries. A refusal has none.
+  const stored = storeSignatures(principal, model, messageSignatures(converted[0]?.message), requestId);
   if (!isObject(value.usage)) {
     result.usage = { ...usage, cost_details: { currency: "USD", status: "unavailable" } };
   } else {
@@ -268,6 +276,7 @@ function streamResponse(params: VertexChatParams, response: Response, upstreamAb
       enqueue(": heartbeat\n\n");
       const heartbeat = setInterval(() => { if (canceled()) clearInterval(heartbeat); else enqueue(": heartbeat\n\n"); }, 5_000);
 
+      const converter = new StreamingChoices();
       let rawUsage: VertexUsage | undefined;
       let done = false;
       let failure: { message: string; code: string } | undefined;
@@ -285,20 +294,13 @@ function streamResponse(params: VertexChatParams, response: Response, upstreamAb
           if (eventError) { failure = { message: eventError.message, code: "upstream_error" }; break; }
           if (!isObject(event)) continue;
           if (isObject(event.usage)) rawUsage = event.usage as VertexUsage;
-          const choices = Array.isArray(event.choices) ? event.choices.filter(isObject) : [];
-          if (choices.length === 0) continue;
-          const deltas = choices.map((choice) => responseDelta(choice.delta));
-          for (const delta of deltas) capture.delta(delta);
+          const choice = Array.isArray(event.choices) ? event.choices.find(isObject) : undefined;
+          if (!choice) continue;
+          capture.delta(choice.delta);
           chunks++;
-          if (!send({
-            id: requestId, object: "chat.completion.chunk", created, model: body.model,
-            choices: choices.map((choice, index) => ({
-              index: typeof choice.index === "number" ? choice.index : index,
-              delta: deltas[index],
-              finish_reason: finishReason(choice.finish_reason),
-              logprobs: null,
-            })),
-          })) break;
+          if (!converter.convert(choice).every((converted) => send({
+            id: requestId, object: "chat.completion.chunk", created, model: body.model, choices: [converted],
+          }))) break;
         }
       } catch (error) {
         if (!canceled()) {
@@ -310,6 +312,8 @@ function streamResponse(params: VertexChatParams, response: Response, upstreamAb
         signal.removeEventListener("abort", onAbort);
       }
 
+      const { refusal } = converter;
+      if (refusal) logAbnormalStopReason("content_filter", model.modelId, requestId, true, refusal.details);
       const outcome = done ? "complete" : canceled() ? "canceled" : "failed";
       if (outcome === "failed") {
         failure ??= { message: STREAM_INTERRUPTED_MESSAGE, code: "stream_interrupted" };
@@ -336,8 +340,8 @@ function streamResponse(params: VertexChatParams, response: Response, upstreamAb
         send({ id: requestId, object: "chat.completion.chunk", created, model: body.model, choices: [], usage: { ...usage, cost_details: { currency: "USD", status: "unavailable" } } });
       }
 
-      // Signatures must be findable when the client sends its next request.
-      if (outcome === "complete") await storeSignatures(principal, model, capture.finish(), requestId);
+      // Signatures must be findable when the client sends its next request. A refused turn must not be sent back.
+      if (outcome === "complete" && !refusal) await storeSignatures(principal, model, capture.finish(), requestId);
 
       if (canceled()) return;
       try {

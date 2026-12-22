@@ -28,7 +28,8 @@ export type FinishReason = "stop" | "length" | "tool_calls" | "content_filter";
  * - stop_sequence: Hit a stop sequence
  * - max_tokens: Reached token limit
  * - tool_use: Model wants to use a tool
- * - content_filtered: Content was filtered
+ * - content_filtered: The provider's safety check refused (see refusal.ts)
+ * - refusal: Claude's own name for that, in case Bedrock passes it on
  * - guardrail_intervened: Guardrail blocked content
  * 
  * OpenAI finish_reason values:
@@ -48,7 +49,7 @@ export function mapStopReason(reason: string | undefined): FinishReason {
     case "tool_use":
       return "tool_calls";
     case "content_filtered":
-      return "content_filter";
+    case "refusal":
     case "guardrail_intervened":
       return "content_filter";
     default:

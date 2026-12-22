@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   buildVertexRequest, finishReason, messageSignatures, responseDelta, responseMessage, signatureLookupKeys, SKIP_SIGNATURE, splitThoughts, sseData,
-  StreamingSignatureCapture, textSignatureKey, toolSignatureKey, vertexUsage,
+  StreamingChoices, StreamingSignatureCapture, textSignatureKey, toolSignatureKey, vertexUsage,
 } from "./vertex";
 import { validateChatCompletionRequest } from "./validate";
 import type { OpenAIChatCompletionRequest } from "./types";
@@ -203,10 +203,78 @@ describe("thought summaries", () => {
   });
 });
 
-test("finishReason keeps OpenAI's reasons and maps others to stop", () => {
+test("finishReason keeps OpenAI's reasons, drops Gemini's after content_filter, and maps others to stop", () => {
   expect(finishReason("tool_calls")).toBe("tool_calls");
+  for (const blocked of ["content_filter", "content_filter: OTHER", "content_filter:SAFETY", "CONTENT_FILTER: PROHIBITED_CONTENT"]) {
+    expect(finishReason(blocked)).toBe("content_filter");
+  }
   expect(finishReason("MALFORMED_FUNCTION_CALL")).toBe("stop");
   expect(finishReason(undefined)).toBeNull();
+});
+
+describe("StreamingChoices", () => {
+  const convert = (...choices: Record<string, unknown>[]) => {
+    const stream = new StreamingChoices();
+    return { choices: choices.map((choice) => stream.convert(choice)), refusal: stream.refusal };
+  };
+  const PROVIDER_TEXT = "The model provider's safety check stopped this response.";
+  const chunk = (delta: Record<string, unknown>) => ({ index: 0, delta, finish_reason: null, logprobs: null });
+  const finish = (category: string | null, explanation: string | null = null) =>
+    ({ index: 0, delta: {}, finish_reason: "content_filter", logprobs: null, stop_details: { type: "refusal", category, explanation } });
+
+  test("passes an answer's deltas on, thought summaries as reasoning", () => {
+    const call = { index: 0, id: "call_1", type: "function", function: { name: "f", arguments: "{}" } };
+    expect(convert(
+      { index: 0, delta: { role: "assistant", content: "Hm.", extra_content: { google: { thought: true } } } },
+      { index: 0, delta: { role: "assistant", content: "Hi" } },
+      { index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" },
+    )).toEqual({
+      choices: [
+        [chunk({ role: "assistant", reasoning_content: "Hm." })],
+        [chunk({ role: "assistant", content: "Hi" })],
+        [{ ...chunk({ role: "assistant", tool_calls: [call] }), finish_reason: "tool_calls" }],
+      ],
+      refusal: null,
+    });
+  });
+
+  test("a prompt Google blocks has no delta: the stream still starts with the role", () => {
+    // As Google's OpenAI-compatible endpoint sends it.
+    expect(convert({ finish_reason: "content_filter: OTHER", index: 0 })).toEqual({
+      choices: [[chunk({ role: "assistant", content: "" }), chunk({ refusal: PROVIDER_TEXT }), finish("other")]],
+      refusal: { text: PROVIDER_TEXT, details: { type: "refusal", category: "other", explanation: null } },
+    });
+  });
+
+  test("keeps the text that comes with the refusal, but not a tool call, and ends there", () => {
+    expect(convert(
+      { index: 0, delta: { role: "assistant", content: "First, " } },
+      { index: 0, delta: { role: "assistant", content: "mix", tool_calls: [{ index: 0, id: "call_1" }] }, finish_reason: "content_filter:SAFETY" },
+      { index: 0, delta: { role: "assistant", content: "" }, finish_reason: "content_filter:SAFETY" },
+    ).choices).toEqual([
+      [chunk({ role: "assistant", content: "First, " })],
+      [chunk({ content: "mix" }), chunk({ refusal: PROVIDER_TEXT }), finish("safety")],
+      [],
+    ]);
+    expect(convert({ delta: { content: "Hi" } }, { delta: { role: "assistant", content: "" }, finish_reason: "content_filter" }).choices[1])
+      .toEqual([chunk({ refusal: PROVIDER_TEXT }), finish(null)]);
+  });
+
+  test("sends a refusal text of Google's once, as the text and the explanation", () => {
+    expect(convert(
+      { delta: { role: "assistant", refusal: "I can't " } },
+      { delta: { refusal: "help with that." }, finish_reason: "content_filter: PROHIBITED_CONTENT" },
+    ).choices).toEqual([
+      [chunk({ role: "assistant" })],
+      [chunk({ refusal: "I can't help with that." }), finish("prohibited_content", "I can't help with that.")],
+    ]);
+    // The model's own words, without a safety stop, as OpenAI's structured outputs return them.
+    expect(convert({ delta: { role: "assistant", refusal: "I can't." } }, { delta: {}, finish_reason: "stop" })).toEqual({
+      choices: [[chunk({ role: "assistant" })], [{ ...chunk({ refusal: "I can't." }), finish_reason: "stop" }]],
+      refusal: null,
+    });
+    expect(responseMessage({ content: null, refusal: "I can't." })).toEqual({ role: "assistant", content: null, refusal: "I can't." });
+  });
 });
 
 test("sseData splits events across chunk boundaries", async () => {

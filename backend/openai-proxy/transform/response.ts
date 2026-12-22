@@ -8,6 +8,7 @@ import type {
   OpenAIResponseMessage,
 } from "./types";
 import { generateChatCompletionId, unixTimestamp, mapStopReason } from "./utils";
+import { bedrockRefusal, refusedMessage } from "./refusal";
 import { transformUsage } from "./usage";
 
 /**
@@ -20,8 +21,9 @@ export function transformResponse(
 ): OpenAIChatCompletionResponse {
   // Extract content from response
   const contentBlocks = bedrockResponse.output?.message?.content ?? [];
+  const refusal = bedrockRefusal(bedrockResponse.stopReason, bedrockResponse.additionalModelResponseFields);
   
-  if (contentBlocks.length === 0) {
+  if (contentBlocks.length === 0 && !refusal) {
     console.warn("[OpenAI Transform] Bedrock response has empty content blocks");
   }
   
@@ -65,16 +67,13 @@ export function transformResponse(
   }
   
   // Build the message
-  const message: OpenAIResponseMessage = {
+  const content = textContent.length > 0 ? textContent : null;
+  const message: OpenAIResponseMessage = refusal ? refusedMessage(content, refusal) : {
     role: "assistant",
-    content: textContent.length > 0 ? textContent : null,
+    content,
     ...(reasoningContent.length > 0 && { reasoning_content: reasoningContent }),
+    ...(toolCalls.length > 0 && { tool_calls: toolCalls }),
   };
-  
-  // Add tool_calls if present
-  if (toolCalls.length > 0) {
-    message.tool_calls = toolCalls;
-  }
   
   // Map stop reason
   const finishReason = mapStopReason(bedrockResponse.stopReason);
@@ -90,6 +89,7 @@ export function transformResponse(
         message,
         finish_reason: finishReason,
         logprobs: null,
+        ...(refusal && { stop_details: refusal.details }),
       },
     ],
     usage: transformUsage(bedrockResponse.usage),
