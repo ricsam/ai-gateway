@@ -11,7 +11,7 @@ import { resolveModel } from "./model-catalog";
 import { applyAliasConverse, applyAliasInvoke } from "./alias-reasoning";
 import { ReasoningConfigError } from "./openai-proxy/transform/reasoning";
 import { getBedrockClient, ProviderNotConfiguredError } from "./bedrock";
-import { calculateCostBreakdown, checkCreditAdmission, deductCredits, type CostBreakdown } from "./credit-service";
+import { calculateCostBreakdown, checkCreditAdmission, deductCredits, NO_COST, type CostBreakdown } from "./credit-service";
 import { authenticateApiKeyPrincipal, requireProxyScope, type ProxyPrincipal } from "./proxy-auth";
 import { addConverseCachePoints } from "./openai-proxy/transform/cache-converse";
 import { addInvokeCacheControl, type AnthropicInvokeBody } from "./openai-proxy/transform/cache-invoke";
@@ -22,8 +22,10 @@ import {
   extractInvokeStreamingCacheUsage,
   extractStreamingCacheUsage,
   mergeCacheUsage,
+  type AnthropicStreamEvent,
   type CacheUsage,
 } from "./openai-proxy/transform/cache-usage";
+import { bedrockRefusal, isOutput, unbilledRefusal, withNote, type Refusal } from "./openai-proxy/transform/refusal";
 import { isControllerClosedError } from "./stream-utils";
 import {
   describeError,
@@ -47,6 +49,7 @@ type ModelInfo = {
   cacheWrite1hPricePerMTok: number | null;
   managedCache: boolean;
   region: string | null;
+  reasoningMode: string | null;
 };
 
 function failure(message: string, status: number, code: string): Response {
@@ -109,13 +112,17 @@ async function settle(params: {
   inputTokens: number;
   outputTokens: number;
   cache: CacheUsage;
+  refusal: Refusal | null;
+  /** Whether the model generated anything: a refusal before any output can be free. */
+  hasOutput: boolean;
 }) {
-  const breakdown = cost(params.model, params.inputTokens, params.outputTokens, params.cache);
+  const unbilled = unbilledRefusal(params);
+  const breakdown = unbilled ? NO_COST : cost(params.model, params.inputTokens, params.outputTokens, params.cache);
   return deductCredits({
     userId: params.principal.userId,
     amount: breakdown.total,
     type: "api",
-    description: `Bedrock ${params.endpoint} call to ${params.model.modelId}`,
+    description: withNote(unbilled, `Bedrock ${params.endpoint} call to ${params.model.modelId}`),
     requestId: params.requestId,
     apiKeyId: params.principal.credentialType === "api_key" ? params.principal.credentialId : undefined,
     source: "api",
@@ -163,6 +170,7 @@ export async function handleBedrockProxy(request: Request, endpoint: BedrockProx
     cacheWrite1hPricePerMTok: model.cacheWrite1hPricePerMTok,
     managedCache: model.managedCache,
     region: model.region,
+    reasoningMode: model.reasoningMode,
   };
   const requestId = request.headers.get("x-request-id")?.trim() || crypto.randomUUID();
 
@@ -196,6 +204,8 @@ async function handleConverse(body: ProxyBody, model: ModelInfo, principal: Prox
     principal, endpoint: "converse", requestId, model, cache,
     inputTokens: output.usage?.inputTokens ?? 0,
     outputTokens: output.usage?.outputTokens ?? 0,
+    refusal: bedrockRefusal(output.stopReason, output.additionalModelResponseFields),
+    hasOutput: (output.output?.message?.content ?? []).some(isOutput),
   });
   return Response.json(output, { headers: { "x-request-id": requestId } });
 }
@@ -212,15 +222,19 @@ async function handleInvoke(body: ProxyBody, model: ModelInfo, principal: ProxyP
   let inputTokens = Math.ceil(requestBytes.length / 4);
   let outputTokens = Math.ceil(responseText.length / 4);
   let cache = emptyCacheUsage();
+  let refusal: Refusal | null = null;
+  let hasOutput = true;
   try {
-    const parsed = JSON.parse(responseText) as { usage?: { input_tokens?: number; output_tokens?: number } };
+    const parsed = JSON.parse(responseText) as { content?: unknown; stop_reason?: string; usage?: { input_tokens?: number; output_tokens?: number } };
     inputTokens = parsed.usage?.input_tokens ?? inputTokens;
     outputTokens = parsed.usage?.output_tokens ?? outputTokens;
     cache = extractInvokeCacheUsage(parsed);
+    refusal = bedrockRefusal(parsed.stop_reason, parsed);
+    hasOutput = !Array.isArray(parsed.content) || parsed.content.some(isOutput);
   } catch {
     // Non-JSON provider responses retain the historical byte-based estimate.
   }
-  await settle({ principal, endpoint: "invoke", requestId, model, inputTokens, outputTokens, cache });
+  await settle({ principal, endpoint: "invoke", requestId, model, inputTokens, outputTokens, cache, refusal, hasOutput });
   return new Response(responseBytes, {
     headers: {
       "content-type": output.contentType ?? "application/json",
@@ -229,11 +243,16 @@ async function handleInvoke(body: ProxyBody, model: ModelInfo, principal: ProxyP
   });
 }
 
+/** An event of Claude's own stream, as InvokeModelWithResponseStream returns it. */
+type ClaudeStreamEvent = AnthropicStreamEvent & { content_block?: unknown; delta?: { stop_reason?: string } };
+
 type StreamState = {
   inputTokens: number;
   outputTokens: number;
   cache: CacheUsage;
   hasUsage: boolean;
+  refusal: Refusal | null;
+  hasOutput: boolean;
   completed: boolean;
   unexpectedError: boolean;
   canceled: boolean;
@@ -248,7 +267,7 @@ function streamResponse(params: {
   onFinish: (state: StreamState) => Promise<void>;
   requestId: string;
 }): Response {
-  const state: StreamState = { inputTokens: 0, outputTokens: 0, cache: emptyCacheUsage(), hasUsage: false, completed: false, unexpectedError: false, canceled: false };
+  const state: StreamState = { inputTokens: 0, outputTokens: 0, cache: emptyCacheUsage(), hasUsage: false, refusal: null, hasOutput: false, completed: false, unexpectedError: false, canceled: false };
   let iterator: AsyncIterator<unknown> | null = null;
   const cancel = (reason: unknown) => {
     if (state.canceled) return;
@@ -311,6 +330,8 @@ async function handleConverseStream(body: ProxyBody, model: ModelInfo, principal
     contentType: "application/x-ndjson",
     serialize(event, state) {
       const value = event as ConverseStreamOutput;
+      if (isOutput(value.contentBlockStart?.start) || isOutput(value.contentBlockDelta?.delta)) state.hasOutput = true;
+      if (value.messageStop) state.refusal = bedrockRefusal(value.messageStop.stopReason, value.messageStop.additionalModelResponseFields);
       if (value.metadata?.usage) {
         state.inputTokens = value.metadata.usage.inputTokens ?? state.inputTokens;
         state.outputTokens = value.metadata.usage.outputTokens ?? state.outputTokens;
@@ -321,7 +342,7 @@ async function handleConverseStream(body: ProxyBody, model: ModelInfo, principal
     },
     async onFinish(state) {
       if (!state.unexpectedError && (state.completed || (state.canceled && state.hasUsage))) {
-        await settle({ principal, endpoint: "converse-stream", requestId, model, inputTokens: state.inputTokens, outputTokens: state.outputTokens, cache: state.cache });
+        await settle({ principal, endpoint: "converse-stream", requestId, model, ...state });
       }
     },
   });
@@ -345,25 +366,29 @@ async function handleInvokeStream(body: ProxyBody, model: ModelInfo, principal: 
       if (!bytes) return null;
       streamedBytes += bytes.length;
       try {
-        const usage = extractInvokeStreamingCacheUsage(new TextDecoder().decode(bytes));
+        const event = JSON.parse(new TextDecoder().decode(bytes)) as ClaudeStreamEvent;
+        const usage = extractInvokeStreamingCacheUsage(event);
         if (usage) {
           state.hasUsage = true;
           if (usage.inputTokens > 0) state.inputTokens = usage.inputTokens;
-          if (usage.outputTokens > 0) state.outputTokens += usage.outputTokens;
+          state.outputTokens = usage.outputTokens;
           state.cache = mergeCacheUsage(state.cache, usage.cacheUsage);
         }
+        if (isOutput(event.content_block) || (event.type === "content_block_delta" && isOutput(event.delta))) state.hasOutput = true;
+        if (event.type === "message_delta") state.refusal = bedrockRefusal(event.delta?.stop_reason, event);
       } catch {
         // Individual event payloads need not be complete JSON documents.
       }
       return bytes;
     },
     async onFinish(state) {
-      if (state.completed) {
-        if (!state.inputTokens) state.inputTokens = Math.ceil(requestBytes.length / 4);
-        if (!state.outputTokens) state.outputTokens = Math.ceil(streamedBytes / 4);
+      // Estimate from the sizes only without any usage: a reported 0 is a count, as for a refusal.
+      if (state.completed && !state.hasUsage) {
+        state.inputTokens = Math.ceil(requestBytes.length / 4);
+        state.outputTokens = Math.ceil(streamedBytes / 4);
       }
       if (!state.unexpectedError && (state.completed || (state.canceled && state.hasUsage))) {
-        await settle({ principal, endpoint: "invoke-stream", requestId, model, inputTokens: state.inputTokens, outputTokens: state.outputTokens, cache: state.cache });
+        await settle({ principal, endpoint: "invoke-stream", requestId, model, ...state });
       }
     },
   });

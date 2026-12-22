@@ -1,5 +1,5 @@
 /**
- * Safety refusals in OpenAI's format.
+ * Safety refusals in OpenAI's format, and which of them cost nothing.
  *
  * A provider's safety check can stop a response before any output, after part
  * of the text, or after a complete tool call. What came before it is no answer,
@@ -19,7 +19,12 @@ export interface Refusal {
   /** What to show the user: the provider's explanation, or the gateway's own sentence. Never empty. */
   text: string;
   details: OpenAIStopDetails;
+  /** The category the provider sent: null when the refusal fits none that has a name, undefined when it sent none. */
+  category: string | null | undefined;
 }
+
+/** What tells whether a model is Claude: its ID, or its configured reasoning control when the ID hides the model. */
+export type ModelIdentity = { modelId: string; reasoningMode: string | null };
 
 const PROVIDER_REFUSAL = "The model provider's safety check stopped this response.";
 const GUARDRAIL_REFUSAL = "An Amazon Bedrock guardrail stopped this response.";
@@ -30,7 +35,7 @@ const nonEmpty = (value: unknown): string | null => typeof value === "string" &&
 
 function refused(category: unknown, explanation: unknown, unexplained = PROVIDER_REFUSAL): Refusal {
   const details: OpenAIStopDetails = { type: "refusal", category: nonEmpty(category), explanation: nonEmpty(explanation) };
-  return { text: details.explanation ?? unexplained, details };
+  return { text: details.explanation ?? unexplained, details, category: category === null ? null : details.category ?? undefined };
 }
 
 /**
@@ -45,14 +50,14 @@ const STOP_DETAILS_PATHS = ["/stop_details", "/delta/stop_details"];
  * hides the model, such as an application inference profile's ARN, counts when
  * the model is configured with one of Claude's reasoning controls.
  */
-function explainsRefusals(model: { modelId: string; reasoningMode: string | null }): boolean {
+function explainsRefusals(model: ModelIdentity): boolean {
   const claude = parseClaudeModel(model.modelId);
   if (claude) return claude.major === null || claude.major >= 4;
   return detectReasoningProfile(model.modelId) === null && (model.reasoningMode?.startsWith("anthropic_") ?? false);
 }
 
 /** Ask Bedrock to return the category and explanation of a refusal, which it otherwise leaves out. */
-export function withStopDetails(request: ConverseCommandInput, model: { modelId: string; reasoningMode: string | null }): ConverseCommandInput {
+export function withStopDetails(request: ConverseCommandInput, model: ModelIdentity): ConverseCommandInput {
   if (!explainsRefusals(model)) return request;
   return { ...request, additionalModelResponseFieldPaths: [...request.additionalModelResponseFieldPaths ?? [], ...STOP_DETAILS_PATHS] };
 }
@@ -69,6 +74,68 @@ export function bedrockRefusal(stopReason: string | undefined, additionalFields:
   const fields = isObject(additionalFields) ? additionalFields : {};
   const details = [fields, fields.delta].map((holder) => isObject(holder) ? holder.stop_details : undefined).find(isObject);
   return refused(details?.category, details?.explanation);
+}
+
+/**
+ * A refusal's category for the log. `missing` means that Claude's category was
+ * asked for and didn't come. Such a refusal is always charged (see
+ * unbilledRefusal), so this is where a wrong path above would show.
+ */
+export function loggedCategory(refusal: Refusal, model: ModelIdentity): string {
+  if (refusal.category === undefined && explainsRefusals(model)) return "missing";
+  return refusal.details.category ?? "none";
+}
+
+/**
+ * The categories in which a refusal of Claude's before any output isn't billed.
+ * Null stands for a refusal that fits none of the named ones. Anthropic and
+ * Amazon Bedrock publish the same list, and both say that it can change:
+ * https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/pricing
+ * https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards-anthropic.html#model-cards-anthropic-billing-notes
+ */
+const UNBILLED_CATEGORIES: ReadonlySet<Refusal["category"]> = new Set(["cyber", "cryptanalysis", "general_harms", null]);
+
+/**
+ * The most output tokens that a response without output reports. It is 1, not
+ * 0, because Bedrock can count one for a refusal with empty content, as in
+ * AWS's two examples of one:
+ * https://docs.aws.amazon.com/bedrock/latest/userguide/claude-messages-fallback-credit.html
+ * https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-anthropic-claude-messages-request-response.html
+ * More than one stands for output that the content doesn't show, such as
+ * thinking that was cut off.
+ */
+const MAX_TOKENS_WITHOUT_OUTPUT = 1;
+
+/**
+ * Whether a content block, or the start or a delta of a streamed one, is output
+ * of the model: text, thinking, a tool call, everything but an empty text.
+ */
+export function isOutput(block: unknown): boolean {
+  return isObject(block) && block.text !== "";
+}
+
+/**
+ * Why a response costs nothing, as a note for the usage history, or null when
+ * it is charged for the tokens the provider reports. Those come with a refusal
+ * whether or not it is billed, so only one that surely isn't billed is free:
+ * Claude refused before any output, in one of the unbilled categories. A
+ * refusal in a new category, or without one, is charged.
+ */
+export function unbilledRefusal({ refusal, model, hasOutput, outputTokens }: {
+  refusal: Refusal | null;
+  model: ModelIdentity;
+  /** Whether any block of the response is output, see isOutput. */
+  hasOutput: boolean;
+  outputTokens: number;
+}): string | null {
+  if (!refusal || !UNBILLED_CATEGORIES.has(refusal.category) || !explainsRefusals(model)) return null;
+  if (hasOutput || outputTokens > MAX_TOKENS_WITHOUT_OUTPUT) return null;
+  return `Not charged: refused before any output${refusal.category ? ` (${refusal.category})` : ""}.`;
+}
+
+/** A usage history description with the note why nothing was charged, which comes first because the history cuts long ones off. */
+export function withNote(note: string | null, description: string): string {
+  return note ? `${note} ${description}` : description;
 }
 
 /** Google's finish reason for a blocked answer, which can end in Gemini's own reason: `content_filter: PROHIBITED_CONTENT`. */

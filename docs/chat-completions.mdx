@@ -107,7 +107,7 @@ data: {...,"choices":[{"index":0,"delta":{},"finish_reason":"content_filter","lo
 - Treat the text before a refusal as incomplete, and never run a tool call from a refused response. A non-streaming response leaves out tool calls and reasoning; a stream may have sent them before the refusal.
 - Leave the refused turn out of later requests. With it in the conversation, the model usually refuses again. The gateway doesn't store a refused response's reasoning.
 - A guardrail's refusal has the guardrail's own message in `content`. A guardrail that only masks values, such as names replaced with `{NAME}`, ends its answer with the same stop reason on Bedrock, so that answer is marked as a refusal too, with the masked text in `content`.
-- A refused response is charged for the tokens the provider reports, like any other.
+- A refused response is charged for the tokens the provider reports, like any other. The exception is a refusal by Claude before any output in category `cyber`, `cryptanalysis`, `general_harms` or `null`: Anthropic doesn't bill it, so it costs nothing. See [Refusals that cost nothing](/docs/credits#refusals-that-cost-nothing).
 
 ## Token usage and context
 

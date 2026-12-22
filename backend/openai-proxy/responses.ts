@@ -3,7 +3,8 @@
  * OpenAI-compatible endpoint.
  */
 import { describeError } from "../upstream-errors";
-import type { OpenAICreditUsage, OpenAIError, OpenAIErrorType, OpenAIStopDetails } from "./transform/types";
+import { loggedCategory, type Refusal, type ModelIdentity } from "./transform/refusal";
+import type { OpenAICreditUsage, OpenAIError, OpenAIErrorType } from "./transform/types";
 
 /**
  * Create an OpenAI-style error response
@@ -53,10 +54,10 @@ export function logUpstreamError(mapped: MappedUpstreamError, error: unknown, re
  * refusal, the line names the category; the provider's explanation stays out of
  * the log, like the conversation itself.
  */
-export function logAbnormalStopReason(reason: string | undefined, modelId: string, requestId: string, streaming: boolean, refusal?: OpenAIStopDetails): void {
+export function logAbnormalStopReason(reason: string | undefined, model: ModelIdentity, requestId: string, streaming: boolean, refusal: Refusal | null): void {
   if (!reason || reason === "end_turn" || reason === "tool_use" || reason === "stop_sequence") return;
-  const category = refusal ? ` category=${refusal.category ?? "none"}` : "";
-  console.warn(`[OpenAI Proxy] Stop reason: request=${requestId} model=${modelId} stream=${streaming} stop=${reason}${category}`);
+  const category = refusal ? ` category=${loggedCategory(refusal, model)}` : "";
+  console.warn(`[OpenAI Proxy] Stop reason: request=${requestId} model=${model.modelId} stream=${streaming} stop=${reason}${category}`);
 }
 
 export function playgroundCreditUsage(settlement: {

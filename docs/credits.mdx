@@ -149,7 +149,7 @@ Both dates are required `YYYY-MM-DD` UTC dates, are inclusive, and may span at m
 
 This is a deliberately focused compatibility subset: LiteLLM-specific teams, model groups, endpoints, compression savings, success/failure counts, filters, and pagination are not exposed. The endpoint never accepts a target user ID and always reports only the owner of the presented inference key.
 
-Both usage endpoints require `credits.read` and return `Cache-Control: no-store`. Spend, request counts, and token metrics count only inference ledger events; monthly resets and administrator adjustments are excluded from those metrics but included in the native summary's budget funding. Zero-priced model calls are still recorded with their request and token counts even though spend is zero.
+Both usage endpoints require `credits.read` and return `Cache-Control: no-store`. Spend, request counts, and token metrics count only inference ledger events; monthly resets and administrator adjustments are excluded from those metrics but included in the native summary's budget funding. Zero-priced model calls and [refusals that cost nothing](#refusals-that-cost-nothing) are still recorded with their request and token counts even though spend is zero.
 
 ## Request admission and settlement
 
@@ -157,9 +157,29 @@ Both usage endpoints require `credits.read` and return `Cache-Control: no-store`
 - Actual provider usage is priced after the response.
 - The ledger records input, output, cache-read, cache-write, total cost, source, model, and request ID.
 - A response can cost more than the balance that was available when it began. Settlement records a partial charge rather than making the ledger negative. Likewise, it never charges more than a monthly spend limit has left: the rest is a partial charge too.
-- A zero-priced model produces no debit.
+- A zero-priced model produces no debit, and neither does a [refusal that costs nothing](#refusals-that-cost-nothing).
 
 An exhausted balance causes subsequent inference calls to return HTTP `402` with code `insufficient_credits`. A reached monthly spend limit returns HTTP `402` with code `monthly_spend_limit_reached` until the next UTC month, whatever the balance; its message names the date the limit resets.
+
+### Refusals that cost nothing
+
+Amazon Bedrock [doesn't bill every refusal](https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards-anthropic.html#model-cards-anthropic-billing-notes) by Claude's safety classifiers, though it reports tokens for all of them. The gateway charges by the same rules, which are [Anthropic's](https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/pricing):
+
+| Claude refused | Category | Cost |
+| --- | --- | --- |
+| Before any output | `cyber`, `cryptanalysis`, `general_harms` or `null` | Nothing |
+| Before any output | `bio`, `frontier_llm`, `reasoning_extraction`, or one the gateway doesn't know | The reported tokens |
+| After some text, thinking or a tool call | Any | The reported tokens |
+
+A free refusal keeps its tokens in `usage` and in the usage history, with a cost of 0 and a description that says why, such as `Not charged: refused before any output (cyber)`.
+
+A refusal is charged whenever the gateway can't tell that it's free:
+
+- **Chat Completions** ask Bedrock for the category. If it doesn't come, clients get `null` as well, and the gateway's `Stop reason:` log line says `category=missing`.
+- **The native Bedrock endpoints** send your request as it is. InvokeModel returns `stop_details`, with the category, by itself. Converse and ConverseStream return it only if the request names it in `additionalModelResponseFieldPaths`: `/stop_details` for Converse, `/delta/stop_details` for ConverseStream.
+- **A model ID that hides the model**, such as an application inference profile's ARN, counts as Claude only if the model's [reasoning control](/docs/administration/models-and-aws#reasoning-effort) is one of Claude's.
+
+A response stopped by your own Bedrock guardrail, by Google's filters or by another model's filter is always charged for the reported tokens.
 
 ## Exactly-once request IDs
 

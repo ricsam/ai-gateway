@@ -1,15 +1,17 @@
 import { describe, expect, test } from "bun:test";
-import { bedrockRefusal, finishChoices, googleRefusal, refusedMessage, withStopDetails } from "./refusal";
+import { bedrockRefusal, finishChoices, googleRefusal, isOutput, loggedCategory, refusedMessage, unbilledRefusal, withNote, withStopDetails } from "./refusal";
 import { mapStopReason } from "./utils";
 
 const EXPLANATION = "This request was declined because it could enable cyber harm.";
 const CYBER = { type: "refusal", category: "cyber", explanation: EXPLANATION } as const;
 const PROVIDER_TEXT = "The model provider's safety check stopped this response.";
 const UNEXPLAINED = { text: PROVIDER_TEXT, details: { type: "refusal", category: null, explanation: null } };
+const CLAUDE = { modelId: "eu.anthropic.claude-opus-5-5", reasoningMode: "auto" };
+const NOVA = { modelId: "us.amazon.nova-2-lite-v1:0", reasoningMode: "auto" };
 
 describe("Bedrock refusals", () => {
   test("read stop_details where Converse and where ConverseStream return them", () => {
-    const refusal = { text: EXPLANATION, details: CYBER };
+    const refusal = { text: EXPLANATION, details: CYBER, category: "cyber" };
     expect(bedrockRefusal("content_filtered", { stop_details: CYBER })).toEqual(refusal);
     expect(bedrockRefusal("content_filtered", { delta: { stop_details: CYBER } })).toEqual(refusal);
     expect(bedrockRefusal("content_filtered", { stop_details: null, delta: { stop_details: CYBER } })).toEqual(refusal);
@@ -21,21 +23,24 @@ describe("Bedrock refusals", () => {
   });
 
   test("have a text of the gateway's when the provider explains nothing", () => {
-    const unexplained = [
+    const uncategorized = [
       undefined, null, "junk", {}, { stop_details: null }, { delta: null }, { delta: { stop_details: null } }, { stop_details: "junk" },
-      { stop_details: { type: "refusal", category: null, explanation: null } },
+      { stop_details: { type: "refusal" } },
       { stop_details: { type: "refusal", category: "", explanation: " " } },
       { stop_details: { type: "refusal", category: 7, explanation: {} } },
     ];
-    for (const fields of unexplained) expect(bedrockRefusal("content_filtered", fields)).toEqual(UNEXPLAINED as never);
+    for (const fields of uncategorized) expect(bedrockRefusal("content_filtered", fields)).toEqual({ ...UNEXPLAINED, category: undefined } as never);
+    // Claude's null category says something: the refusal fits none of the named ones.
+    expect(bedrockRefusal("content_filtered", { stop_details: { type: "refusal", category: null, explanation: null } })).toEqual({ ...UNEXPLAINED, category: null } as never);
     expect(bedrockRefusal("content_filtered", { stop_details: { type: "refusal", category: "bio" } }))
-      .toEqual({ text: PROVIDER_TEXT, details: { type: "refusal", category: "bio", explanation: null } });
+      .toEqual({ text: PROVIDER_TEXT, details: { type: "refusal", category: "bio", explanation: null }, category: "bio" });
   });
 
   test("tell the customer's own guardrail from the provider's safety check", () => {
     expect(bedrockRefusal("guardrail_intervened", { stop_details: CYBER })).toEqual({
       text: "An Amazon Bedrock guardrail stopped this response.",
       details: { type: "refusal", category: "guardrail", explanation: null },
+      category: "guardrail",
     });
   });
 
@@ -44,6 +49,50 @@ describe("Bedrock refusals", () => {
       expect(bedrockRefusal(reason, { stop_details: CYBER })).toBeNull();
     }
   });
+});
+
+describe("unbilledRefusal", () => {
+  const refused = (category?: unknown) => bedrockRefusal("content_filtered", { stop_details: { type: "refusal", ...(category !== undefined && { category }) } });
+  const note = (params: Partial<Parameters<typeof unbilledRefusal>[0]>) =>
+    unbilledRefusal({ refusal: refused("cyber"), model: CLAUDE, hasOutput: false, outputTokens: 0, ...params });
+
+  test("is a refusal before any output, in a category that Anthropic doesn't bill", () => {
+    for (const category of ["cyber", "cryptanalysis", "general_harms"]) {
+      expect(note({ refusal: refused(category) })).toBe(`Not charged: refused before any output (${category}).`);
+    }
+    expect(note({ refusal: refused(null) })).toBe("Not charged: refused before any output.");
+    // Empty content can come with one output token.
+    expect(note({ outputTokens: 1 })).toBe("Not charged: refused before any output (cyber).");
+  });
+
+  test("is no other response", () => {
+    for (const category of ["bio", "frontier_llm", "reasoning_extraction", "new_category", "Cyber", "", undefined]) expect(note({ refusal: refused(category) })).toBeNull();
+    expect(note({ hasOutput: true })).toBeNull();
+    expect(note({ outputTokens: 2 })).toBeNull();
+    expect(note({ refusal: null })).toBeNull();
+    expect(note({ model: NOVA })).toBeNull();
+    expect(note({ refusal: bedrockRefusal("guardrail_intervened", { stop_details: CYBER }) })).toBeNull();
+  });
+
+  test("goes by any content but an empty text, in Converse's and in Claude's own form", () => {
+    for (const block of [
+      { text: "Hi" }, { text: " " }, { toolUse: { toolUseId: "1", name: "f", input: {} } }, { reasoningContent: { text: "" } }, { reasoningContent: { signature: "s" } },
+      { type: "text_delta", text: "Hi" }, { type: "tool_use", id: "1", name: "f", input: {} }, { type: "thinking", thinking: "", signature: "" }, { type: "redacted_thinking", data: "x" },
+    ]) expect(isOutput(block)).toBe(true);
+    for (const block of [undefined, null, { text: "" }, { type: "text", text: "", citations: null }]) expect(isOutput(block)).toBe(false);
+  });
+
+  test("puts its note first in the usage history's description", () => {
+    expect(withNote(note({}), "Chat completion using m")).toBe("Not charged: refused before any output (cyber). Chat completion using m");
+    expect(withNote(null, "Chat completion using m")).toBe("Chat completion using m");
+  });
+});
+
+test("the log tells a category that didn't come from Claude's null category", () => {
+  const logged = (details: unknown, model = CLAUDE) => loggedCategory(bedrockRefusal("content_filtered", { stop_details: details })!, model);
+  expect([logged(CYBER), logged({ ...CYBER, category: null }), logged(null), logged({ type: "refusal" })]).toEqual(["cyber", "none", "missing", "missing"]);
+  // Only Claude is asked for one.
+  expect([logged(null, NOVA), loggedCategory(googleRefusal("content_filter")!, { modelId: "google/gemini-4-neon", reasoningMode: "auto" })]).toEqual(["none", "none"]);
 });
 
 describe("withStopDetails", () => {
@@ -97,15 +146,15 @@ describe("Google refusals", () => {
       ["Content_Filter : spii ", "spii"],
     ];
     for (const [reason, category] of reasons) {
-      expect(googleRefusal(reason)).toEqual({ text: PROVIDER_TEXT, details: { type: "refusal", category, explanation: null } });
+      expect(googleRefusal(reason)).toEqual({ text: PROVIDER_TEXT, details: { type: "refusal", category, explanation: null }, category: category ?? undefined });
     }
   });
 
   test("keep a refusal text that Google sends", () => {
     expect(googleRefusal("content_filter: OTHER", "I can't help with that.")).toEqual({
-      text: "I can't help with that.", details: { type: "refusal", category: "other", explanation: "I can't help with that." },
+      text: "I can't help with that.", details: { type: "refusal", category: "other", explanation: "I can't help with that." }, category: "other",
     });
-    for (const text of [undefined, null, "", {}]) expect(googleRefusal("content_filter", text)).toEqual(UNEXPLAINED as never);
+    for (const text of [undefined, null, "", {}]) expect(googleRefusal("content_filter", text)).toEqual({ ...UNEXPLAINED, category: undefined } as never);
   });
 
   test("don't come from other finish reasons, whatever text comes with them", () => {

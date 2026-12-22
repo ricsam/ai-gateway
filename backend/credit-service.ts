@@ -40,6 +40,9 @@ export interface CostBreakdown {
   cacheWrite1hCost: number;
 }
 
+/** What a response costs that isn't charged, whatever tokens it reports. */
+export const NO_COST: CostBreakdown = { total: 0, inputCost: 0, outputCost: 0, cacheReadCost: 0, cacheWrite5mCost: 0, cacheWrite1hCost: 0 };
+
 export async function deductCredits(params: {
   userId: string;
   amount: number;

@@ -196,7 +196,7 @@ interface UsageSummary {
 
 interface UsageEvent {
   id: string; time: string; userId: string; username: string; source: string; type: string; model: string | null;
-  creditsAdded: number; creditsConsumed: number; inputTokens: number; outputTokens: number;
+  description: string | null; creditsAdded: number; creditsConsumed: number; inputTokens: number; outputTokens: number;
 }
 
 export const usageGroup: CommandGroup = {
@@ -259,6 +259,7 @@ export const usageGroup: CommandGroup = {
           { header: "CONSUMED", value: (event) => event.creditsConsumed ? formatCredits(event.creditsConsumed, 4) : "", align: "right" },
           { header: "INPUT", value: (event) => event.inputTokens ? formatInteger(event.inputTokens) : "", align: "right" },
           { header: "OUTPUT", value: (event) => event.outputTokens ? formatInteger(event.outputTokens) : "", align: "right" },
+          { header: "DESCRIPTION", value: (event) => event.description, wide: true },
         ], "No ledger events found.");
         if (context.output !== "json" && items.length && offset + items.length < total) context.io.err(`Showing ${offset + 1}-${offset + items.length} of ${total}; use --limit and --offset for more.\n`);
       },

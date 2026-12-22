@@ -211,8 +211,8 @@ async function completeResponse(params: VertexChatParams, raw: unknown): Promise
       ...(refusal && { stop_details: refusal.details }),
     };
   });
-  const refusal = converted[0]?.stop_details;
-  if (refusal) logAbnormalStopReason("content_filter", model.modelId, requestId, false, refusal);
+  const refusal = googleRefusal(choices[0]?.finish_reason);
+  if (refusal) logAbnormalStopReason("content_filter", model, requestId, false, refusal);
   const result: Json = {
     id: requestId,
     object: "chat.completion",
@@ -313,7 +313,7 @@ function streamResponse(params: VertexChatParams, response: Response, upstreamAb
       }
 
       const { refusal } = converter;
-      if (refusal) logAbnormalStopReason("content_filter", model.modelId, requestId, true, refusal.details);
+      if (refusal) logAbnormalStopReason("content_filter", model, requestId, true, refusal);
       const outcome = done ? "complete" : canceled() ? "canceled" : "failed";
       if (outcome === "failed") {
         failure ??= { message: STREAM_INTERRUPTED_MESSAGE, code: "stream_interrupted" };

@@ -242,7 +242,7 @@ describe("StreamingChoices", () => {
     // As Google's OpenAI-compatible endpoint sends it.
     expect(convert({ finish_reason: "content_filter: OTHER", index: 0 })).toEqual({
       choices: [[chunk({ role: "assistant", content: "" }), chunk({ refusal: PROVIDER_TEXT }), finish("other")]],
-      refusal: { text: PROVIDER_TEXT, details: { type: "refusal", category: "other", explanation: null } },
+      refusal: { text: PROVIDER_TEXT, details: { type: "refusal", category: "other", explanation: null }, category: "other" },
     });
   });
 
