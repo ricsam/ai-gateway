@@ -12,6 +12,7 @@ import { applyAliasConverse, applyAliasInvoke } from "./alias-reasoning";
 import { ReasoningConfigError } from "./openai-proxy/transform/reasoning";
 import { getBedrockClient, ProviderNotConfiguredError } from "./bedrock";
 import { calculateCostBreakdown, checkCreditAdmission, deductCredits, NO_COST, type CostBreakdown } from "./credit-service";
+import type { CreditSettlement } from "./credit-settlement";
 import { authenticateApiKeyPrincipal, requireProxyScope, type ProxyPrincipal } from "./proxy-auth";
 import { addConverseCachePoints } from "./openai-proxy/transform/cache-converse";
 import { addInvokeCacheControl, type AnthropicInvokeBody } from "./openai-proxy/transform/cache-invoke";
@@ -26,7 +27,8 @@ import {
   type CacheUsage,
 } from "./openai-proxy/transform/cache-usage";
 import { bedrockRefusal, isOutput, unbilledRefusal, withNote, type Refusal } from "./openai-proxy/transform/refusal";
-import { isControllerClosedError } from "./stream-utils";
+import { callLimit, trackCall } from "./provider-calls";
+import { clientStream } from "./stream-utils";
 import {
   describeError,
   isUnreadableUpstreamResponse,
@@ -51,6 +53,30 @@ type ModelInfo = {
   region: string | null;
   reasoningMode: string | null;
 };
+
+/** One request to a native endpoint. */
+type Call = {
+  principal: ProxyPrincipal;
+  endpoint: BedrockProxyEndpoint;
+  requestId: string;
+  /** The gateway's own ID of the call, to settle it under. */
+  settlementId: string;
+  model: ModelInfo;
+  /** Aborted when the client leaves. That ends neither the call nor its charge. */
+  signal: AbortSignal;
+};
+
+/** What an answer has reported. */
+type Reported = {
+  inputTokens: number;
+  outputTokens: number;
+  cache: CacheUsage;
+  refusal: Refusal | null;
+  /** Whether the model generated anything: a refusal before any output can be free. */
+  hasOutput: boolean;
+};
+
+const describeCall = (call: Pick<Call, "requestId" | "model" | "endpoint">) => `request=${call.requestId} model=${call.model.modelId} endpoint=${call.endpoint}`;
 
 function failure(message: string, status: number, code: string): Response {
   return Response.json({ error: { message, code } }, { status });
@@ -104,36 +130,26 @@ function cost(model: ModelInfo, inputTokens: number, outputTokens: number, cache
   });
 }
 
-async function settle(params: {
-  principal: ProxyPrincipal;
-  endpoint: BedrockProxyEndpoint;
-  requestId: string;
-  settlementId: string;
-  model: ModelInfo;
-  inputTokens: number;
-  outputTokens: number;
-  cache: CacheUsage;
-  refusal: Refusal | null;
-  /** Whether the model generated anything: a refusal before any output can be free. */
-  hasOutput: boolean;
-}) {
-  const unbilled = unbilledRefusal(params);
-  const breakdown = unbilled ? NO_COST : cost(params.model, params.inputTokens, params.outputTokens, params.cache);
+async function settle(call: Call, reported: Reported): Promise<CreditSettlement> {
+  const { model, principal, endpoint } = call;
+  const { inputTokens, outputTokens, cache } = reported;
+  const unbilled = unbilledRefusal({ ...reported, model });
+  const breakdown = unbilled ? NO_COST : cost(model, inputTokens, outputTokens, cache);
   return deductCredits({
-    userId: params.principal.userId,
+    userId: principal.userId,
     amount: breakdown.total,
     type: "api",
-    description: withNote(unbilled, `Bedrock ${params.endpoint} call to ${params.model.modelId}`),
-    settlementId: params.settlementId,
-    requestId: params.requestId,
-    apiKeyId: params.principal.credentialType === "api_key" ? params.principal.credentialId : undefined,
+    description: withNote(unbilled, `Bedrock ${endpoint} call to ${model.modelId}`),
+    settlementId: call.settlementId,
+    requestId: call.requestId,
+    apiKeyId: principal.credentialType === "api_key" ? principal.credentialId : undefined,
     source: "api",
-    modelId: params.model.modelId,
-    inputTokens: params.inputTokens,
-    outputTokens: params.outputTokens,
-    cacheReadTokens: params.cache.cacheReadTokens,
-    cacheWrite5mTokens: params.cache.cacheWrite5mTokens,
-    cacheWrite1hTokens: params.cache.cacheWrite1hTokens,
+    modelId: model.modelId,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens: cache.cacheReadTokens,
+    cacheWrite5mTokens: cache.cacheWrite5mTokens,
+    cacheWrite1hTokens: cache.cacheWrite1hTokens,
     inputCost: breakdown.inputCost,
     outputCost: breakdown.outputCost,
     cacheReadCost: breakdown.cacheReadCost,
@@ -142,7 +158,16 @@ async function settle(params: {
   });
 }
 
-export async function handleBedrockProxy(request: Request, endpoint: BedrockProxyEndpoint): Promise<Response> {
+/** Log what the answer of a client that left cost, which the client itself can't see. */
+function logWithoutClient(call: Call, reported: Reported, settlement: CreditSettlement): void {
+  console.log(`[Bedrock Proxy] Complete: ${describeCall(call)} input=${reported.inputTokens} output=${reported.outputTokens} actualCost=${settlement.actualCost.toFixed(6)} charged=${settlement.creditsCharged.toFixed(6)} balanceAfter=${settlement.balanceAfter.toFixed(6)} client=left`);
+}
+
+export function handleBedrockProxy(request: Request, endpoint: BedrockProxyEndpoint): Promise<Response> {
+  return trackCall(answerNativeRequest(request, endpoint));
+}
+
+async function answerNativeRequest(request: Request, endpoint: BedrockProxyEndpoint): Promise<Response> {
   const auth = requireProxyScope(await authenticateApiKeyPrincipal(request), "ai.invoke");
   if (!auth.ok) return failure(auth.message, auth.status, auth.code);
 
@@ -177,6 +202,7 @@ export async function handleBedrockProxy(request: Request, endpoint: BedrockProx
   // The request ID is for tracing, and a client can send the same one again. The call is settled under an ID of its own.
   const settlementId = crypto.randomUUID();
   const requestId = request.headers.get("x-request-id")?.trim() || crypto.randomUUID();
+  const call: Call = { principal: auth.principal, endpoint, requestId, settlementId, model: modelInfo, signal: request.signal };
 
   try {
     body = { ...body, modelId: model.modelId };
@@ -187,62 +213,71 @@ export async function handleBedrockProxy(request: Request, endpoint: BedrockProx
         : { ...body, body: applyAliasInvoke(body.body, model, resolved.alias) };
     }
     const client = await getBedrockClient(model.region);
+    // From here on the answer is read to its end and charged, so this is the last moment at which a client that left costs nothing.
+    if (request.signal.aborted) {
+      console.info(`[Bedrock Proxy] Client left before the request was sent: ${describeCall(call)}`);
+      return failure("Client request aborted", 400, "request_aborted");
+    }
     switch (endpoint) {
-      case "converse": return await handleConverse(body, modelInfo, auth.principal, requestId, settlementId, client);
-      case "converse-stream": return await handleConverseStream(body, modelInfo, auth.principal, requestId, settlementId, client, request.signal);
-      case "invoke": return await handleInvoke(body, modelInfo, auth.principal, requestId, settlementId, client);
-      case "invoke-stream": return await handleInvokeStream(body, modelInfo, auth.principal, requestId, settlementId, client, request.signal);
+      case "converse": return await handleConverse(body, call, client);
+      case "converse-stream": return await handleConverseStream(body, call, client);
+      case "invoke": return await handleInvoke(body, call, client);
+      case "invoke-stream": return await handleInvokeStream(body, call, client);
     }
   } catch (error) {
     return mapError(error, { requestId, modelId: model.modelId, endpoint });
   }
 }
 
-async function handleConverse(body: ProxyBody, model: ModelInfo, principal: ProxyPrincipal, requestId: string, settlementId: string, client: BedrockRuntimeClient): Promise<Response> {
+async function handleConverse(body: ProxyBody, call: Call, client: BedrockRuntimeClient): Promise<Response> {
   const { modelId, ...rest } = body;
   let input = { modelId, ...rest } as ConverseCommandInput;
-  if (model.managedCache) input = addConverseCachePoints(input);
-  const output = await client.send(new ConverseCommand(input));
-  const cache = extractConverseCacheUsage(output.usage);
-  await settle({
-    principal, endpoint: "converse", requestId, settlementId, model, cache,
+  if (call.model.managedCache) input = addConverseCachePoints(input);
+  const output = await client.send(new ConverseCommand(input), { abortSignal: callLimit() });
+  const reported: Reported = {
     inputTokens: output.usage?.inputTokens ?? 0,
     outputTokens: output.usage?.outputTokens ?? 0,
+    cache: extractConverseCacheUsage(output.usage),
     refusal: bedrockRefusal(output.stopReason, output.additionalModelResponseFields),
     hasOutput: (output.output?.message?.content ?? []).some(isOutput),
-  });
-  return Response.json(output, { headers: { "x-request-id": requestId } });
+  };
+  const settlement = await settle(call, reported);
+  if (call.signal.aborted) logWithoutClient(call, reported, settlement);
+  return Response.json(output, { headers: { "x-request-id": call.requestId } });
 }
 
-async function handleInvoke(body: ProxyBody, model: ModelInfo, principal: ProxyPrincipal, requestId: string, settlementId: string, client: BedrockRuntimeClient): Promise<Response> {
+async function handleInvoke(body: ProxyBody, call: Call, client: BedrockRuntimeClient): Promise<Response> {
   const { modelId, body: requestBody, ...rest } = body;
-  const transformed = model.managedCache && requestBody && typeof requestBody === "object"
+  const transformed = call.model.managedCache && requestBody && typeof requestBody === "object"
     ? addInvokeCacheControl(requestBody as AnthropicInvokeBody)
     : requestBody;
   const requestBytes = bodyBytes(transformed);
-  const output = await client.send(new InvokeModelCommand({ modelId, body: requestBytes, ...rest }));
+  const output = await client.send(new InvokeModelCommand({ modelId, body: requestBytes, ...rest }), { abortSignal: callLimit() });
   const responseBytes = output.body ?? new Uint8Array();
   const responseText = new TextDecoder().decode(responseBytes);
-  let inputTokens = Math.ceil(requestBytes.length / 4);
-  let outputTokens = Math.ceil(responseText.length / 4);
-  let cache = emptyCacheUsage();
-  let refusal: Refusal | null = null;
-  let hasOutput = true;
+  const reported: Reported = {
+    inputTokens: Math.ceil(requestBytes.length / 4),
+    outputTokens: Math.ceil(responseText.length / 4),
+    cache: emptyCacheUsage(),
+    refusal: null,
+    hasOutput: true,
+  };
   try {
     const parsed = JSON.parse(responseText) as { content?: unknown; stop_reason?: string; usage?: { input_tokens?: number; output_tokens?: number } };
-    inputTokens = parsed.usage?.input_tokens ?? inputTokens;
-    outputTokens = parsed.usage?.output_tokens ?? outputTokens;
-    cache = extractInvokeCacheUsage(parsed);
-    refusal = bedrockRefusal(parsed.stop_reason, parsed);
-    hasOutput = !Array.isArray(parsed.content) || parsed.content.some(isOutput);
+    reported.inputTokens = parsed.usage?.input_tokens ?? reported.inputTokens;
+    reported.outputTokens = parsed.usage?.output_tokens ?? reported.outputTokens;
+    reported.cache = extractInvokeCacheUsage(parsed);
+    reported.refusal = bedrockRefusal(parsed.stop_reason, parsed);
+    reported.hasOutput = !Array.isArray(parsed.content) || parsed.content.some(isOutput);
   } catch {
     // Non-JSON provider responses retain the historical byte-based estimate.
   }
-  await settle({ principal, endpoint: "invoke", requestId, settlementId, model, inputTokens, outputTokens, cache, refusal, hasOutput });
+  const settlement = await settle(call, reported);
+  if (call.signal.aborted) logWithoutClient(call, reported, settlement);
   return new Response(responseBytes, {
     headers: {
       "content-type": output.contentType ?? "application/json",
-      "x-request-id": requestId,
+      "x-request-id": call.requestId,
     },
   });
 }
@@ -250,124 +285,121 @@ async function handleInvoke(body: ProxyBody, model: ModelInfo, principal: ProxyP
 /** An event of Claude's own stream, as InvokeModelWithResponseStream returns it. */
 type ClaudeStreamEvent = AnthropicStreamEvent & { content_block?: unknown; delta?: { stop_reason?: string } };
 
-type StreamState = {
-  inputTokens: number;
-  outputTokens: number;
-  cache: CacheUsage;
+type StreamState = Reported & {
   hasUsage: boolean;
-  refusal: Refusal | null;
-  hasOutput: boolean;
-  completed: boolean;
-  unexpectedError: boolean;
-  canceled: boolean;
+  /** Whether the stream's last event was read, so that the answer is whole. */
+  ended: boolean;
 };
 
-function streamResponse(params: {
-  source: AsyncIterable<unknown>;
-  signal: AbortSignal;
-  abort: AbortController;
+/**
+ * Stream Bedrock's events to the client in their native form. They are read to
+ * the end whether or not the client stays, because Bedrock reports the usage
+ * only then. What a client that left doesn't get is discarded.
+ */
+async function streamResponse(call: Call, params: {
+  /** Send the request. Bedrock's client returns the stream only with its first event, which a client can leave before. */
+  send: () => Promise<AsyncIterable<unknown> | undefined>;
   contentType: string;
-  serialize: (event: unknown, state: StreamState) => Uint8Array | null;
-  onFinish: (state: StreamState) => Promise<void>;
-  requestId: string;
-}): Response {
-  const state: StreamState = { inputTokens: 0, outputTokens: 0, cache: emptyCacheUsage(), hasUsage: false, refusal: null, hasOutput: false, completed: false, unexpectedError: false, canceled: false };
-  let iterator: AsyncIterator<unknown> | null = null;
-  const cancel = (reason: unknown) => {
-    if (state.canceled) return;
-    state.canceled = true;
-    if (!params.abort.signal.aborted) params.abort.abort(reason);
-    if (iterator?.return) void iterator.return();
-  };
-  const onAbort = () => cancel(new Error("Client request aborted"));
-  if (params.signal.aborted) onAbort(); else params.signal.addEventListener("abort", onAbort);
-
-  const stream = new ReadableStream<Uint8Array>({
-    async start(controller) {
-      const safeEnqueue = (value: Uint8Array) => {
-        if (state.canceled) return false;
-        try { controller.enqueue(value); return true; }
-        catch (error) { if (isControllerClosedError(error)) { cancel(error); return false; } throw error; }
-      };
-      try {
-        iterator = params.source[Symbol.asyncIterator]();
-        while (!state.canceled) {
-          const next = await iterator.next();
-          if (next.done) { state.completed = true; break; }
-          const bytes = params.serialize(next.value, state);
-          if (bytes && !safeEnqueue(bytes)) break;
-        }
-      } catch (error) {
-        if (!state.canceled && !isControllerClosedError(error)) {
-          state.unexpectedError = true;
-          try { controller.error(error); } catch { /* downstream is already closed */ }
-        }
-      } finally {
-        params.signal.removeEventListener("abort", onAbort);
-        try { await params.onFinish(state); } catch (error) { console.error("Bedrock stream settlement failed", error); }
-        if (!state.unexpectedError && !state.canceled) {
-          try { controller.close(); } catch { /* downstream is already closed */ }
-        }
-      }
-    },
-    cancel,
+  /** Note what an event reports. */
+  read: (event: unknown, state: StreamState) => void;
+  /** The event as the client gets it. */
+  bytes: (event: unknown) => Uint8Array | undefined;
+  /** Complete what the stream reported, before it is settled. */
+  finish?: (state: StreamState) => void;
+}): Promise<Response> {
+  const startedAt = performance.now();
+  const client = clientStream(call.signal, () => {
+    console.info(`[Bedrock Proxy] Client left, reading the answer to its end: ${describeCall(call)} after=${Math.round(performance.now() - startedAt)}ms`);
   });
-  return new Response(stream, {
+  const events = await params.send().catch((error) => {
+    client.close();
+    throw error;
+  });
+  if (!events) {
+    client.close();
+    return failure("No stream in response", 500, "no_stream");
+  }
+
+  const readAnswer = async (): Promise<void> => {
+    const state: StreamState = { inputTokens: 0, outputTokens: 0, cache: emptyCacheUsage(), hasUsage: false, refusal: null, hasOutput: false, ended: false };
+    try {
+      for await (const event of events) {
+        params.read(event, state);
+        const bytes = client.left ? undefined : params.bytes(event);
+        if (bytes) client.send(bytes);
+      }
+    } catch (error) {
+      if (!state.ended) {
+        console.error(`[Bedrock Proxy] Stream failed: ${describeCall(call)} error=${describeError(error)}`);
+        client.fail(error);
+        return;
+      }
+      // An error after the last event is the end of the stream: the answer is whole.
+      console.warn(`[Bedrock Proxy] Stream failed after its last event, response kept: ${describeCall(call)} error=${describeError(error)}`);
+    }
+    params.finish?.(state);
+    try {
+      const settlement = await settle(call, state);
+      if (client.left) logWithoutClient(call, state, settlement);
+    } catch (error) {
+      console.error("Bedrock stream settlement failed", error);
+    }
+    client.close();
+  };
+  trackCall(readAnswer()).catch((error) => {
+    console.error(`[Bedrock Proxy] Stream failed: ${describeCall(call)}`, error);
+    client.fail(error);
+  });
+
+  return new Response(client.body, {
     headers: {
       "content-type": params.contentType,
       "cache-control": "no-cache",
-      "x-request-id": params.requestId,
+      "x-request-id": call.requestId,
     },
   });
 }
 
-async function handleConverseStream(body: ProxyBody, model: ModelInfo, principal: ProxyPrincipal, requestId: string, settlementId: string, client: BedrockRuntimeClient, signal: AbortSignal): Promise<Response> {
+async function handleConverseStream(body: ProxyBody, call: Call, client: BedrockRuntimeClient): Promise<Response> {
   const { modelId, ...rest } = body;
   let input = { modelId, ...rest } as ConverseCommandInput;
-  if (model.managedCache) input = addConverseCachePoints(input);
-  const abort = new AbortController();
-  const output = await client.send(new ConverseStreamCommand(input), { abortSignal: abort.signal });
-  if (!output.stream) return failure("No stream in response", 500, "no_stream");
+  if (call.model.managedCache) input = addConverseCachePoints(input);
   const encoder = new TextEncoder();
-  return streamResponse({
-    source: output.stream as AsyncIterable<ConverseStreamOutput>, signal, abort, requestId,
+  return streamResponse(call, {
+    send: async () => (await client.send(new ConverseStreamCommand(input), { abortSignal: callLimit() })).stream,
     contentType: "application/x-ndjson",
-    serialize(event, state) {
+    read(event, state) {
       const value = event as ConverseStreamOutput;
       if (isOutput(value.contentBlockStart?.start) || isOutput(value.contentBlockDelta?.delta)) state.hasOutput = true;
-      if (value.messageStop) state.refusal = bedrockRefusal(value.messageStop.stopReason, value.messageStop.additionalModelResponseFields);
+      if (value.messageStop) {
+        state.refusal = bedrockRefusal(value.messageStop.stopReason, value.messageStop.additionalModelResponseFields);
+        state.ended = true;
+      }
       if (value.metadata?.usage) {
         state.inputTokens = value.metadata.usage.inputTokens ?? state.inputTokens;
         state.outputTokens = value.metadata.usage.outputTokens ?? state.outputTokens;
         state.cache = extractStreamingCacheUsage(value.metadata);
         state.hasUsage = true;
       }
-      return encoder.encode(`${JSON.stringify(value)}\n`);
     },
-    async onFinish(state) {
-      if (!state.unexpectedError && (state.completed || (state.canceled && state.hasUsage))) {
-        await settle({ principal, endpoint: "converse-stream", requestId, settlementId, model, ...state });
-      }
-    },
+    bytes: (event) => encoder.encode(`${JSON.stringify(event)}\n`),
   });
 }
 
-async function handleInvokeStream(body: ProxyBody, model: ModelInfo, principal: ProxyPrincipal, requestId: string, settlementId: string, client: BedrockRuntimeClient, signal: AbortSignal): Promise<Response> {
+async function handleInvokeStream(body: ProxyBody, call: Call, client: BedrockRuntimeClient): Promise<Response> {
   const { modelId, body: requestBody, ...rest } = body;
-  const transformed = model.managedCache && requestBody && typeof requestBody === "object"
+  const transformed = call.model.managedCache && requestBody && typeof requestBody === "object"
     ? addInvokeCacheControl(requestBody as AnthropicInvokeBody)
     : requestBody;
   const requestBytes = bodyBytes(transformed);
-  const abort = new AbortController();
-  const output = await client.send(new InvokeModelWithResponseStreamCommand({ modelId, body: requestBytes, ...rest }), { abortSignal: abort.signal });
-  if (!output.body) return failure("No stream in response", 500, "no_stream");
+  const chunkBytes = (event: unknown) => (event as { chunk?: { bytes?: Uint8Array } }).chunk?.bytes;
   let streamedBytes = 0;
-  return streamResponse({
-    source: output.body as AsyncIterable<unknown>, signal, abort, requestId,
+  return streamResponse(call, {
+    send: async () => (await client.send(new InvokeModelWithResponseStreamCommand({ modelId, body: requestBytes, ...rest }), { abortSignal: callLimit() })).body,
     contentType: "application/octet-stream",
-    serialize(event, state) {
-      const bytes = (event as { chunk?: { bytes?: Uint8Array } }).chunk?.bytes;
-      if (!bytes) return null;
+    read(chunk, state) {
+      const bytes = chunkBytes(chunk);
+      if (!bytes) return;
       streamedBytes += bytes.length;
       try {
         const event = JSON.parse(new TextDecoder().decode(bytes)) as ClaudeStreamEvent;
@@ -380,20 +412,18 @@ async function handleInvokeStream(body: ProxyBody, model: ModelInfo, principal: 
         }
         if (isOutput(event.content_block) || (event.type === "content_block_delta" && isOutput(event.delta))) state.hasOutput = true;
         if (event.type === "message_delta") state.refusal = bedrockRefusal(event.delta?.stop_reason, event);
+        // Bedrock adds its metrics to the last event of every model.
+        if (event.type === "message_stop" || "amazon-bedrock-invocationMetrics" in event) state.ended = true;
       } catch {
         // Individual event payloads need not be complete JSON documents.
       }
-      return bytes;
     },
-    async onFinish(state) {
+    bytes: chunkBytes,
+    finish(state) {
       // Estimate from the sizes only without any usage: a reported 0 is a count, as for a refusal.
-      if (state.completed && !state.hasUsage) {
-        state.inputTokens = Math.ceil(requestBytes.length / 4);
-        state.outputTokens = Math.ceil(streamedBytes / 4);
-      }
-      if (!state.unexpectedError && (state.completed || (state.canceled && state.hasUsage))) {
-        await settle({ principal, endpoint: "invoke-stream", requestId, settlementId, model, ...state });
-      }
+      if (state.hasUsage) return;
+      state.inputTokens = Math.ceil(requestBytes.length / 4);
+      state.outputTokens = Math.ceil(streamedBytes / 4);
     },
   });
 }

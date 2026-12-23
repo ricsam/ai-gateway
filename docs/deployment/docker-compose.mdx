@@ -48,6 +48,16 @@ The `postgres_data` Docker volume contains the database. Removing the stack with
   Back up `postgres_data` and `SETTINGS_ENCRYPTION_KEY` together. A database backup without the encryption key cannot recover encrypted provider credentials.
 </Warning>
 
+## Stop and update
+
+When the `app` container is stopped or replaced, it takes no new requests and first [finishes the answers that are running](/docs/operations/production#shutdown), so that they are charged. Docker allows it 10 seconds for that and then kills it. To give it longer, for example 10 minutes, stop it yourself before you update the stack:
+
+```bash
+docker compose stop --timeout 600 app
+```
+
+Or set `stop_grace_period: 10m` for the `app` service in a `compose.override.yaml`, which then holds for `docker compose up` and `down` as well. The gateway is not available until the last answer is over.
+
 ## Common commands
 
 ```bash

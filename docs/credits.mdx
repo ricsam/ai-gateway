@@ -154,12 +154,27 @@ Both usage endpoints require `credits.read` and return `Cache-Control: no-store`
 ## Request admission and settlement
 
 - A user needs a positive balance when inference begins, and, with a [monthly spend limit](#monthly-spend-limit), to have been charged less than the limit in the current UTC month.
-- Actual provider usage is priced after the response. Every request is charged for the usage that its provider reports, whatever [request ID](#request-ids) it has.
+- Actual provider usage is priced after the response. Every request is charged for the usage that its provider reports, whatever [request ID](#request-ids) it has, and whether or not its client [stays for the answer](#stopped-answers).
 - The ledger records input, output, cache-read, cache-write, total cost, source, model, and request ID.
 - A response can cost more than the balance that was available when it began. Settlement records a partial charge rather than making the ledger negative. Likewise, it never charges more than a monthly spend limit has left: the rest is a partial charge too.
 - A zero-priced model produces no debit, and neither does a [refusal that costs nothing](#refusals-that-cost-nothing).
 
 An exhausted balance causes subsequent inference calls to return HTTP `402` with code `insufficient_credits`. A reached monthly spend limit returns HTTP `402` with code `monthly_spend_limit_reached` until the next UTC month, whatever the balance; its message names the date the limit resets.
+
+### Stopped answers
+
+A client can close its connection before its answer is complete, because someone pressed Stop, a timeout struck or the network broke. What the request costs then depends on who serves the model:
+
+| The client leaves | Amazon Bedrock | Google Vertex AI |
+| --- | --- | --- |
+| Before the gateway has sent the request | Nothing | Nothing |
+| Before the answer is complete, even before its first text | The whole answer | Nothing |
+| After the answer is complete | The whole answer | The whole answer |
+
+- **Bedrock** reports what an answer used only at its end. So the gateway reads the answer to its end, discards what nobody receives, and charges the reported usage. The request appears in the usage history once the model has finished, with all its tokens, including those that the client never received. To limit what an answer can cost, set an output limit such as `max_completion_tokens`.
+- **Vertex AI** requests are canceled when the client leaves, and don't appear in the usage history.
+
+This holds on every endpoint that calls a model, streamed or not. If the provider itself [breaks an answer off](/docs/chat-completions#when-the-upstream-breaks-off-a-stream), at most the usage it reported before that is charged. A refusal that costs nothing stays free without its client.
 
 ### Refusals that cost nothing
 
@@ -198,7 +213,7 @@ It comes back as the completion's `id`, or in the `X-Request-ID` header of a nat
 Request IDs may contain letters, numbers, `.`, `_`, `:`, and `-`, up to 128 characters. Chat Completions replace any other ID with one of the gateway's. The native endpoints accept it, and the ledger keeps its first 1,000 characters.
 
 <Warning>
-  The ID has no effect on charging. A retry is another request: the model answers again, and it's charged again, also with the same ID. A request that returns an HTTP error costs nothing. If the connection to the gateway breaks instead, the request may still have been answered and charged.
+  The ID has no effect on charging. A retry is another request: the model answers again, and it's charged again, also with the same ID. A request that returns an HTTP error costs nothing. If the connection to the gateway breaks or times out instead, a request to a Bedrock model is usually [answered and charged](#stopped-answers) all the same.
 </Warning>
 
 ## Monthly credits

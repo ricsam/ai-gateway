@@ -27,6 +27,17 @@ export function errorResponse(
   return Response.json(error, { status });
 }
 
+/** The response to a request whose client has left without an answer. */
+export function clientAbortedResponse(): Response {
+  return errorResponse("Client request aborted", "invalid_request_error", 400, "request_aborted");
+}
+
+/** For a client that left before its request was sent to the provider: it costs nothing. */
+export function clientLeftResponse(requestId: string, modelId: string): Response {
+  console.info(`[OpenAI Proxy] Client left before the request was sent: request=${requestId} model=${modelId}`);
+  return clientAbortedResponse();
+}
+
 export interface MappedUpstreamError {
   status: number;
   type: OpenAIErrorType;

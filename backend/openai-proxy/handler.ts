@@ -45,11 +45,12 @@ import { fetchRemoteImages } from "./remote-image";
 import { addConverseCachePoints } from "./transform/cache-converse";
 import { extractConverseCacheUsage, extractStreamingCacheUsage, emptyCacheUsage } from "./transform/cache-usage";
 import type { CacheUsage } from "./transform/cache-usage";
-import type { OpenAIChatCompletionChunk, OpenAIToolCallDelta, OpenAIChatCompletionRequest, OpenAIError, OpenAIErrorType } from "./transform/types";
+import type { OpenAIChatCompletionChunk, OpenAIDeltaMessage, OpenAIToolCallDelta, OpenAIChatCompletionRequest, OpenAIError, OpenAIErrorType } from "./transform/types";
 import { generateChatCompletionId, unixTimestamp, mapStopReason } from "./transform/utils";
 import { getBedrockClient } from "../bedrock";
-import { isControllerClosedError } from "../stream-utils";
-import { errorResponse, logAbnormalStopReason, logUpstreamError, playgroundCreditUsage, STREAM_INTERRUPTED_MESSAGE, type MappedUpstreamError } from "./responses";
+import { callLimit, trackCall } from "../provider-calls";
+import { clientStream } from "../stream-utils";
+import { clientLeftResponse, errorResponse, logAbnormalStopReason, logUpstreamError, playgroundCreditUsage, STREAM_INTERRUPTED_MESSAGE, type MappedUpstreamError } from "./responses";
 import { handleVertexChatCompletion } from "./vertex";
 import {
   describeError,
@@ -83,13 +84,14 @@ interface BedrockAttempt {
 
 /**
  * Send a request, and send its fallback once if Bedrock rejects what reasoning
- * replay added. Returns whether the replayed request was the one that succeeded.
+ * replay added, unless the client has left: a rejected request has no answer to
+ * read. Returns whether the replayed request was the one that succeeded.
  */
-async function sendWithReplayFallback<T>(attempt: BedrockAttempt, send: (input: ConverseCommandInput) => Promise<T>): Promise<{ response: T; replayUsed: boolean }> {
+async function sendWithReplayFallback<T>(attempt: BedrockAttempt, send: (input: ConverseCommandInput) => Promise<T>, client: AbortSignal): Promise<{ response: T; replayUsed: boolean }> {
   try {
     return { response: await send(attempt.request), replayUsed: true };
   } catch (error) {
-    if (!attempt.fallback || !attempt.replay || !isReplayRejection(error)) throw error;
+    if (client.aborted || !attempt.fallback || !attempt.replay || !isReplayRejection(error)) throw error;
     noteReplayRejection(attempt.replay, error);
     return { response: await send(attempt.fallback), replayUsed: false };
   }
@@ -157,10 +159,11 @@ function streamFailureError(error: unknown): OpenAIError["error"] {
 /**
  * Handle OpenAI-compatible /v1/chat/completions requests
  */
-export async function handleOpenAIProxy(
-  request: Request,
-  authMode: "api_key" | "session" = "api_key",
-): Promise<Response> {
+export function handleOpenAIProxy(request: Request, authMode: "api_key" | "session" = "api_key"): Promise<Response> {
+  return trackCall(answerChatCompletion(request, authMode));
+}
+
+async function answerChatCompletion(request: Request, authMode: "api_key" | "session"): Promise<Response> {
   // 1. Authenticate to the shared proxy-principal boundary and enforce endpoint scope.
   const authResult = requireProxyScope(
     authMode === "session"
@@ -344,22 +347,18 @@ export async function handleOpenAIProxy(
   try {
     // Create region-specific Bedrock client lazily inside the mapped error boundary.
     const bedrockClient = await getBedrockClient(modelInfo.region);
+    // From here on the answer is read to its end and charged, so this is the last moment at which a client that left costs nothing.
+    if (request.signal.aborted) return clientLeftResponse(requestId, modelInfo.modelId);
     if (body.stream === true) {
       // 8. Streaming request
       return await handleStreamingRequest(attempt, modelInfo, principal, body.model, requestId, settlementId, bedrockClient, request.signal);
     } else {
       // 9. Non-streaming request
-      return await handleNonStreamingRequest(attempt, modelInfo, principal, body.model, requestId, settlementId, bedrockClient);
+      return await handleNonStreamingRequest(attempt, modelInfo, principal, body.model, requestId, settlementId, bedrockClient, request.signal);
     }
   } catch (error) {
-    const streaming = body.stream === true;
-    // The client left before the upstream answered: that is not an upstream failure.
-    if (request.signal.aborted) {
-      console.info(`[OpenAI Proxy] Request canceled: request=${requestId} model=${modelInfo.modelId} stream=${streaming} before the upstream answered`);
-      return errorResponse("Client request aborted", "invalid_request_error", 400, "request_aborted");
-    }
     const mapped = mapUpstreamError(error);
-    logUpstreamError(mapped, error, requestId, modelInfo.modelId, streaming);
+    logUpstreamError(mapped, error, requestId, modelInfo.modelId, body.stream === true);
     return errorResponse(mapped.message, mapped.type, mapped.status, mapped.code);
   }
 }
@@ -374,12 +373,15 @@ async function handleNonStreamingRequest(
   requestedModel: string,
   requestId: string,
   settlementId: string,
-  bedrockClient: BedrockRuntimeClient
+  bedrockClient: BedrockRuntimeClient,
+  requestSignal: AbortSignal
 ): Promise<Response> {
   const userId = principal.userId;
+  const limit = callLimit();
   const { response, replayUsed } = await sendWithReplayFallback<ConverseCommandOutput>(
     attempt,
-    (input) => bedrockClient.send(new ConverseCommand(input)),
+    (input) => bedrockClient.send(new ConverseCommand(input), { abortSignal: limit }),
+    requestSignal,
   );
 
   // Extract token usage
@@ -451,7 +453,7 @@ async function handleNonStreamingRequest(
     });
 
     console.log(
-      `[OpenAI Proxy] Complete: request=${requestId} model=${model.modelId} stop=${response.stopReason ?? "none"} input=${inputTokens} output=${outputTokens} actualCost=${costBreakdown.total.toFixed(6)} charged=${settlement.creditsCharged.toFixed(6)} balanceAfter=${settlement.balanceAfter.toFixed(6)} partial=${settlement.partiallyCharged}`,
+      `[OpenAI Proxy] Complete: request=${requestId} model=${model.modelId} stop=${response.stopReason ?? "none"} input=${inputTokens} output=${outputTokens} actualCost=${costBreakdown.total.toFixed(6)} charged=${settlement.creditsCharged.toFixed(6)} balanceAfter=${settlement.balanceAfter.toFixed(6)} partial=${settlement.partiallyCharged}${requestSignal.aborted ? " client=left" : ""}`,
     );
     openaiResponse.usage = settledUsage(openaiResponse.usage, costBreakdown, settlement);
     if (principal.credentialType === "session") {
@@ -468,22 +470,22 @@ async function handleNonStreamingRequest(
 }
 
 /**
- * Handle streaming chat completion request
- */
-/**
  * Handles a streaming OpenAI-compatible chat completion request by proxying to
  * Bedrock's ConverseStream API and transforming events to SSE chunks.
+ *
+ * The answer is read to its end whether or not the client stays, because
+ * Bedrock reports its usage only then. What a client that left doesn't get is
+ * discarded, and the call is settled like any other.
  *
  * Timeout chain (client → proxy → Bedrock):
  *   - Bun serve idleTimeout (server.ts): 255s - prevents the server from closing
  *     idle connections before Bedrock responds.
- *   - SSE heartbeat (below): sends `: heartbeat\n\n` comments every 15s to keep
+ *   - SSE heartbeat (below): sends `: heartbeat\n\n` comments every 5s to keep
  *     the connection alive through intermediate proxies and client read timeouts.
  *   - Client-side: clients (e.g. OpenCode) must set their HTTP read/idle timeout
  *     to at least 120s. Large-context requests to Claude Opus can have a
  *     time-to-first-token of 10-30s+. If the client timeout is too short, it will
- *     disconnect before Bedrock starts streaming, causing "consumer canceled stream"
- *     errors and infinite retry loops.
+ *     disconnect before Bedrock starts streaming, and pay for answers it never got.
  */
 async function handleStreamingRequest(
   attempt: BedrockAttempt,
@@ -497,516 +499,291 @@ async function handleStreamingRequest(
 ): Promise<Response> {
   const userId = principal.userId;
   const startedAt = performance.now();
-  const upstreamAbortController = new AbortController();
-  const abortUpstream = (reason: unknown): void => {
-    if (!upstreamAbortController.signal.aborted) {
-      upstreamAbortController.abort(reason);
-    }
-  };
-
-  const onRequestAbort = () => {
-    abortUpstream(new Error("Client request aborted"));
-  };
-
-  if (requestSignal.aborted) {
-    onRequestAbort();
-  } else {
-    requestSignal.addEventListener("abort", onRequestAbort);
-  }
-
+  const elapsed = () => `${Math.round(performance.now() - startedAt)}ms`;
+  // Bedrock's client returns the stream only with its first event, which a client can leave before.
+  const client = clientStream(requestSignal, () => {
+    console.info(`[OpenAI Proxy] Client left, reading the answer to its end: request=${requestId} model=${model.modelId} after=${elapsed()}`);
+  });
+  const limit = callLimit();
   const sendStream = (input: ConverseCommandInput): Promise<ConverseStreamCommandOutput> =>
-    bedrockClient.send(new ConverseStreamCommand(input), { abortSignal: upstreamAbortController.signal });
-  const sent = await sendWithReplayFallback(attempt, sendStream).catch((error) => {
-    requestSignal.removeEventListener("abort", onRequestAbort);
+    bedrockClient.send(new ConverseStreamCommand(input), { abortSignal: limit });
+  const sent = await sendWithReplayFallback(attempt, sendStream, requestSignal).catch((error) => {
+    client.close();
     throw error;
   });
   const response = sent.response;
   let replayUsed = sent.replayUsed;
 
   if (!response.stream) {
-    requestSignal.removeEventListener("abort", onRequestAbort);
+    client.close();
     return errorResponse("No stream in response", "server_error", 500, "no_stream");
   }
 
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let cacheUsage = emptyCacheUsage();
-  let hasUsageMetadata = false;
-  let finalUsage = transformUsage(undefined);
-  let stopReason: string | undefined;
-  let refusal: Refusal | null = null;
-  /** Whether the model generated anything: a refusal before any output can be free. */
-  let hasOutput = false;
-  // Only messageStop completes a response. Bedrock's event stream also ends
-  // without an error when the upstream connection drops between events.
-  let messageStopReceived = false;
-  let upstreamEnded = false;
-  /** What reading the upstream threw, other than the client going away. */
-  let upstreamFailure: { error: unknown } | undefined;
-  /** The response stream was errored; nothing more can be sent. */
-  let streamErrored = false;
-  /** How many events of each type arrived, for the log of a failed stream. */
-  const received = new Map<string, number>();
-  let isCanceled = false;
-  let isControllerClosed = false;
-  let cancellationLogged = false;
-  let streamIterator: AsyncIterator<ConverseStreamOutput> | null = null;
-  // Whether any data chunk reached the client; until then a rejected replay can be retried.
+  const encoder = new TextEncoder();
+  const chunkHead = { id: requestId, object: "chat.completion.chunk", created: unixTimestamp(), model: requestedModel } as const;
+  // Whether any data chunk was sent; until then a rejected replay can be retried.
   let dataSent = false;
-  let reasoningCapture = attempt.replay ? new StreamingReasoningCapture() : null;
-  let storedReasoning: Promise<void> = Promise.resolve();
-
-  // SSE formatting
-  const id = requestId;
-  const created = unixTimestamp();
-  
-  // Map Bedrock contentBlockIndex to OpenAI tool_calls array index
-  const blockToToolIndex = new Map<number, number>();
-  let nextToolIndex = 0;
-
-  const isStreamCanceled = (): boolean =>
-    isCanceled || isControllerClosed || requestSignal.aborted || upstreamAbortController.signal.aborted;
-
-  const logCancellationOnce = (reason: string): void => {
-    if (cancellationLogged) {
-      return;
-    }
-    cancellationLogged = true;
-    console.info(`[OpenAI Proxy] Stream canceled: request=${requestId} model=${model.modelId} ${reason}`);
+  const sendChunk = (chunk: Omit<OpenAIChatCompletionChunk, keyof typeof chunkHead>): void => {
+    if (!client.left && client.send(encoder.encode(`data: ${JSON.stringify({ ...chunkHead, ...chunk })}\n\n`))) dataSent = true;
   };
+  const sendDelta = (delta: OpenAIDeltaMessage): void => sendChunk({ choices: [{ index: 0, delta, finish_reason: null, logprobs: null }] });
 
-  const cancelStream = (reason: unknown): void => {
-    if (isCanceled) {
-      return;
-    }
-    isCanceled = true;
-    abortUpstream(reason);
-    if (streamIterator && typeof streamIterator.return === "function") {
-      void streamIterator.return();
-    }
-  };
+  /** Read Bedrock's events to the end, passing them on while the client is there, then settle the call. */
+  const readAnswer = async (): Promise<void> => {
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let cacheUsage = emptyCacheUsage();
+    let hasUsageMetadata = false;
+    let finalUsage = transformUsage(undefined);
+    let stopReason: string | undefined;
+    let refusal: Refusal | null = null;
+    /** Whether the model generated anything: a refusal before any output can be free. */
+    let hasOutput = false;
+    // Only messageStop completes a response. Bedrock's event stream also ends
+    // without an error when the upstream connection drops between events.
+    let complete = false;
+    /** What reading the upstream threw. */
+    let upstreamFailure: { error: unknown } | undefined;
+    /** How many events of each type arrived, for the log of a failed stream. */
+    const received = new Map<string, number>();
+    let reasoningCapture = attempt.replay ? new StreamingReasoningCapture() : null;
+    let storedReasoning: Promise<void> = Promise.resolve();
 
-  // Create a readable stream that transforms Bedrock events to OpenAI SSE
-  const stream = new ReadableStream<Uint8Array>({
-    async start(controller) {
-      const encoder = new TextEncoder();
+    // Map Bedrock contentBlockIndex to OpenAI tool_calls array index
+    const blockToToolIndex = new Map<number, number>();
+    let nextToolIndex = 0;
 
-      const safeEnqueue = (chunkBytes: Uint8Array): boolean => {
-        if (isStreamCanceled()) {
-          return false;
-        }
+    // Send an immediate SSE comment to keep the connection alive while Bedrock
+    // processes the prompt. SSE comments (lines starting with ':') are ignored
+    // by compliant SSE parsers but flush the first byte to the client, preventing
+    // read timeouts during Bedrock's time-to-first-token (which can be 10-30s+
+    // for large contexts on models like Claude Opus).
+    const heartbeatBytes = encoder.encode(": heartbeat\n\n");
+    client.send(heartbeatBytes);
+
+    // Send periodic heartbeats every 5s while waiting for Bedrock events.
+    // This prevents intermediate proxies and clients from timing out on idle
+    // connections during long prompt processing.
+    const heartbeatInterval = setInterval(() => {
+      if (!client.send(heartbeatBytes)) clearInterval(heartbeatInterval);
+    }, 5_000);
+
+    try {
+      let events = response.stream![Symbol.asyncIterator]();
+      while (true) {
+        let next: IteratorResult<ConverseStreamOutput>;
         try {
-          controller.enqueue(chunkBytes);
-          return true;
+          next = await events.next();
         } catch (error) {
-          if (isControllerClosedError(error)) {
-            isControllerClosed = true;
-            cancelStream(error);
-            return false;
-          }
-          throw error;
+          // A rejection of replayed reasoning can also arrive as the stream's
+          // first event. Before any data reached the client, retry without it.
+          if (dataSent || client.left || !replayUsed || !attempt.fallback || !attempt.replay || !isReplayRejection(error)) throw error;
+          noteReplayRejection(attempt.replay, error);
+          replayUsed = false;
+          reasoningCapture = new StreamingReasoningCapture();
+          const retry = await sendStream(attempt.fallback);
+          if (!retry.stream) throw error;
+          events = retry.stream[Symbol.asyncIterator]();
+          continue;
         }
-      };
+        if (next.done) break;
+        const event = next.value;
+        for (const type of Object.keys(event)) received.set(type, (received.get(type) ?? 0) + 1);
+        if (isOutput(event.contentBlockStart?.start) || isOutput(event.contentBlockDelta?.delta)) hasOutput = true;
+        // A client that misses a part of the answer can't send the turn back, so its reasoning isn't needed.
+        if (client.left && (event.contentBlockStart || event.contentBlockDelta)) reasoningCapture = null;
 
-      const safeClose = (): boolean => {
-        if (isStreamCanceled()) {
-          return false;
-        }
-        try {
-          controller.close();
-          isControllerClosed = true;
-          return true;
-        } catch (error) {
-          if (isControllerClosedError(error)) {
-            isControllerClosed = true;
-            return false;
-          }
-          throw error;
-        }
-      };
-
-      const safeError = (error: unknown): boolean => {
-        if (isStreamCanceled()) {
-          return false;
-        }
-        try {
-          controller.error(error);
-          isControllerClosed = true;
-          return true;
-        } catch (controllerError) {
-          if (isControllerClosedError(controllerError)) {
-            isControllerClosed = true;
-            return false;
-          }
-          throw controllerError;
-        }
-      };
-
-      const sendChunk = (chunk: OpenAIChatCompletionChunk): boolean => {
-        const enqueued = safeEnqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
-        if (enqueued) dataSent = true;
-        return enqueued;
-      };
-
-      // Send an immediate SSE comment to keep the connection alive while Bedrock
-      // processes the prompt. SSE comments (lines starting with ':') are ignored
-      // by compliant SSE parsers but flush the first byte to the client, preventing
-      // read timeouts during Bedrock's time-to-first-token (which can be 10-30s+
-      // for large contexts on models like Claude Opus).
-      const heartbeatBytes = encoder.encode(": heartbeat\n\n");
-      safeEnqueue(heartbeatBytes);
-
-      // Send periodic heartbeats every 5s while waiting for Bedrock events.
-      // This prevents intermediate proxies and clients from timing out on idle
-      // connections during long prompt processing.
-      const heartbeatInterval = setInterval(() => {
-        if (isStreamCanceled()) {
-          clearInterval(heartbeatInterval);
-          return;
-        }
-        safeEnqueue(heartbeatBytes);
-      }, 5_000);
-
-      try {
-        streamIterator = response.stream![Symbol.asyncIterator]();
-        while (true) {
-          if (isStreamCanceled()) {
-            break;
-          }
-
-          let next: IteratorResult<ConverseStreamOutput>;
-          try {
-            next = await streamIterator.next();
-          } catch (error) {
-            // A rejection of replayed reasoning can also arrive as the stream's
-            // first event. Before any data reached the client, retry without it.
-            if (dataSent || !replayUsed || !attempt.fallback || !attempt.replay || !isReplayRejection(error) || isStreamCanceled()) throw error;
-            noteReplayRejection(attempt.replay, error);
-            replayUsed = false;
-            reasoningCapture = new StreamingReasoningCapture();
-            const retry = await sendStream(attempt.fallback);
-            if (!retry.stream) throw error;
-            streamIterator = retry.stream[Symbol.asyncIterator]();
-            continue;
-          }
-          const { value: event, done } = next;
-          if (done) {
-            upstreamEnded = true;
-            break;
-          }
-          for (const type of Object.keys(event)) received.set(type, (received.get(type) ?? 0) + 1);
-          if (isOutput(event.contentBlockStart?.start) || isOutput(event.contentBlockDelta?.delta)) hasOutput = true;
-
-          // Handle messageStart event
-          if (event.messageStart) {
-            const enqueued = sendChunk({
-              id,
-              object: "chat.completion.chunk",
-              created,
-              model: requestedModel,
-              choices: [{
-                index: 0,
-                delta: { role: "assistant", content: "" },
-                finish_reason: null,
-                logprobs: null,
-              }],
-            });
-            if (!enqueued) {
-              break;
-            }
-          }
-
-          // Handle contentBlockStart event
-          if (event.contentBlockStart) {
-            const start = event.contentBlockStart.start;
-            const blockIndex = event.contentBlockStart.contentBlockIndex ?? 0;
-            
-            // Check if this is a toolUse start
-            if (start && "toolUse" in start && start.toolUse) {
-              const toolUse = start.toolUse;
-              const toolIndex = nextToolIndex++;
-              blockToToolIndex.set(blockIndex, toolIndex);
-              
-              const toolCallDelta: OpenAIToolCallDelta = {
-                index: toolIndex,
-                id: toolUse.toolUseId ?? `call_${crypto.randomUUID()}`,
-                type: "function",
-                function: {
-                  name: toolUse.name ?? "",
-                  arguments: "",
-                },
-              };
-              reasoningCapture?.toolUseStart(blockIndex, toolCallDelta.id!, toolUse.name ?? "");
-              
-              const enqueued = sendChunk({
-                id,
-                object: "chat.completion.chunk",
-                created,
-                model: requestedModel,
-                choices: [{
-                  index: 0,
-                  delta: { tool_calls: [toolCallDelta] },
-                  finish_reason: null,
-                  logprobs: null,
-                }],
-              });
-              if (!enqueued) {
-                break;
-              }
-            }
-          }
-
-          // Handle contentBlockDelta event
-          if (event.contentBlockDelta) {
-            const delta = event.contentBlockDelta.delta;
-            const blockIndex = event.contentBlockDelta.contentBlockIndex ?? 0;
-            reasoningCapture?.delta(blockIndex, delta);
-            
-            // Bedrock thinking-capable models can emit reasoning blocks. Keep
-            // them separate from visible answer text for the model playground.
-            if (delta && "reasoningContent" in delta && delta.reasoningContent) {
-              const reasoning = "text" in delta.reasoningContent ? delta.reasoningContent.text : undefined;
-              if (reasoning) {
-                const enqueued = sendChunk({
-                  id,
-                  object: "chat.completion.chunk",
-                  created,
-                  model: requestedModel,
-                  choices: [{ index: 0, delta: { reasoning_content: reasoning }, finish_reason: null, logprobs: null }],
-                });
-                if (!enqueued) break;
-              }
-            }
-
-            // Handle text delta
-            if (delta && "text" in delta && delta.text !== undefined) {
-              const enqueued = sendChunk({
-                id,
-                object: "chat.completion.chunk",
-                created,
-                model: requestedModel,
-                choices: [{
-                  index: 0,
-                  delta: { content: delta.text },
-                  finish_reason: null,
-                  logprobs: null,
-                }],
-              });
-              if (!enqueued) {
-                break;
-              }
-            }
-            
-            // Handle toolUse delta (arguments)
-            if (delta && "toolUse" in delta && delta.toolUse) {
-              const toolIndex = blockToToolIndex.get(blockIndex) ?? 0;
-              const input = delta.toolUse.input ?? "";
-              
-              const enqueued = sendChunk({
-                id,
-                object: "chat.completion.chunk",
-                created,
-                model: requestedModel,
-                choices: [{
-                  index: 0,
-                  delta: {
-                    tool_calls: [{
-                      index: toolIndex,
-                      function: { arguments: input },
-                    }],
-                  },
-                  finish_reason: null,
-                  logprobs: null,
-                }],
-              });
-              if (!enqueued) {
-                break;
-              }
-            }
-          }
-
-          // Handle messageStop event
-          if (event.messageStop) {
-            messageStopReceived = true;
-            stopReason = event.messageStop.stopReason;
-            const additionalFields = event.messageStop.additionalModelResponseFields;
-            refusal = bedrockRefusal(stopReason, additionalFields);
-            logAbnormalStopReason(stopReason, model, requestId, true, refusal);
-            // Every content block is complete: store the reasoning while the stream
-            // finishes, so it is saved before the client can send its next request.
-            // A refused turn must not be sent back, so its reasoning is not stored.
-            if (attempt.replay && reasoningCapture) {
-              const capture = reasoningCapture;
-              const startsNewChain = reportInputTransformations(attempt.replay, additionalFields);
-              if (!refusal) storedReasoning = storeReasoning(attempt.replay, () => capture.finish(), { replayUsed, startsNewChain });
-              reasoningCapture = null;
-            }
-            
-            const enqueued = finishChoices(mapStopReason(stopReason), refusal).every((choice) => sendChunk({
-              id,
-              object: "chat.completion.chunk",
-              created,
-              model: requestedModel,
-              choices: [choice],
-            }));
-            if (!enqueued) {
-              break;
-            }
-          }
-
-          // Handle metadata event (contains usage info)
-          if (event.metadata?.usage) {
-            inputTokens = event.metadata.usage.inputTokens ?? 0;
-            outputTokens = event.metadata.usage.outputTokens ?? 0;
-            cacheUsage = extractStreamingCacheUsage(event.metadata);
-            hasUsageMetadata = true;
-            finalUsage = transformUsage(event.metadata.usage);
-            
-            const enqueued = sendChunk({
-              id,
-              object: "chat.completion.chunk",
-              created,
-              model: requestedModel,
-              choices: [],
-              usage: finalUsage,
-            });
-            if (!enqueued) {
-              break;
-            }
-          }
-        }
-      } catch (error) {
-        if (isStreamCanceled() || isControllerClosedError(error)) {
-          logCancellationOnce("downstream closed");
-        } else {
-          upstreamFailure = { error };
-        }
-      } finally {
-        clearInterval(heartbeatInterval);
-        requestSignal.removeEventListener("abort", onRequestAbort);
-        // A response is complete once messageStop arrived, whatever happens after it;
-        // a stream that ends or fails before then was cut off by the upstream.
-        const outcome: "complete" | "canceled" | "failed" =
-          messageStopReceived && (upstreamEnded || !isStreamCanceled()) ? "complete"
-            : isStreamCanceled() ? "canceled"
-              : "failed";
-
-        if (outcome === "complete") {
-          if (upstreamFailure) {
-            console.warn(`[OpenAI Proxy] Stream failed after messageStop, response kept: request=${requestId} model=${model.modelId} error=${describeError(upstreamFailure.error)}`);
-          }
-          if (!hasUsageMetadata) {
-            console.warn(`[OpenAI Proxy] Stream completed with no usage metadata: request=${requestId} model=${model.modelId} stop=${stopReason ?? "none"}`);
-          }
-        } else if (outcome === "canceled") {
-          logCancellationOnce(hasUsageMetadata ? "billed using metadata" : "no usage metadata, not billed");
-        } else {
-          const events = [...received].map(([type, count]) => `${type}:${count}`).join(",") || "nothing";
-          const reason = upstreamFailure ? describeError(upstreamFailure.error) : "the upstream ended the stream before messageStop";
-          console.error(`[OpenAI Proxy] Stream failed: request=${requestId} model=${model.modelId} after=${Math.round(performance.now() - startedAt)}ms received=${events} usage=${hasUsageMetadata ? "reported" : "none"} error=${reason}`);
+        // Handle messageStart event
+        if (event.messageStart) {
+          sendDelta({ role: "assistant", content: "" });
         }
 
-        // The upstream charges what it reported, so a cut-off or canceled stream is billed too.
-        if (hasUsageMetadata) {
-          try {
-            const unbilled = unbilledRefusal({ refusal, model, hasOutput, outputTokens });
-            const costBreakdown = unbilled ? NO_COST : calculateCostBreakdown({
-              inputTokens,
-              outputTokens,
-              inputPricePerMTok: model.inputPricePerMTok,
-              outputPricePerMTok: model.outputPricePerMTok,
-              cacheReadTokens: cacheUsage.cacheReadTokens,
-              cacheWrite5mTokens: cacheUsage.cacheWrite5mTokens,
-              cacheWrite1hTokens: cacheUsage.cacheWrite1hTokens,
-              cacheReadPricePerMTok: model.cacheReadPricePerMTok ?? undefined,
-              cacheWrite5mPricePerMTok: model.cacheWrite5mPricePerMTok ?? undefined,
-              cacheWrite1hPricePerMTok: model.cacheWrite1hPricePerMTok ?? undefined,
-            });
+        // Handle contentBlockStart event
+        if (event.contentBlockStart) {
+          const start = event.contentBlockStart.start;
+          const blockIndex = event.contentBlockStart.contentBlockIndex ?? 0;
 
-            const settlement = await deductCredits({
-              userId,
-              amount: costBreakdown.total,
-              type: principal.credentialType === "session" ? "chat" : "api",
-              description: withNote(unbilled, `Streaming chat completion using ${model.modelId}`),
-              settlementId,
-              requestId,
-              apiKeyId: principal.credentialType === "api_key" ? principal.credentialId : undefined,
-              source: principal.credentialType === "session" ? "playground" : "api",
-              modelId: model.modelId,
-              inputTokens,
-              outputTokens,
-              cacheReadTokens: cacheUsage.cacheReadTokens,
-              cacheWrite5mTokens: cacheUsage.cacheWrite5mTokens,
-              cacheWrite1hTokens: cacheUsage.cacheWrite1hTokens,
-              inputCost: costBreakdown.inputCost,
-              outputCost: costBreakdown.outputCost,
-              cacheReadCost: costBreakdown.cacheReadCost,
-              cacheWrite5mCost: costBreakdown.cacheWrite5mCost,
-              cacheWrite1hCost: costBreakdown.cacheWrite1hCost,
-            });
+          // Check if this is a toolUse start
+          if (start && "toolUse" in start && start.toolUse) {
+            const toolUse = start.toolUse;
+            const toolIndex = nextToolIndex++;
+            blockToToolIndex.set(blockIndex, toolIndex);
 
-            if (!isStreamCanceled()) {
-              sendChunk({
-                id,
-                object: "chat.completion.chunk",
-                created,
-                model: requestedModel,
-                choices: [],
-                usage: settledUsage(finalUsage, costBreakdown, settlement),
-                ...(principal.credentialType === "session" ? { credit_usage: playgroundCreditUsage(settlement) } : {}),
-              });
-            }
-
-            // Log completion/cost for billed streams
-            const stop = stopReason ?? (outcome === "canceled" ? "canceled" : outcome === "failed" ? "interrupted" : "none");
-            console.log(
-              `[OpenAI Proxy] Complete: request=${requestId} model=${model.modelId} stop=${stop} input=${inputTokens} output=${outputTokens} actualCost=${costBreakdown.total.toFixed(6)} charged=${(settlement?.creditsCharged ?? 0).toFixed(6)} balanceAfter=${settlement?.balanceAfter.toFixed(6) ?? "unchanged"} partial=${settlement?.partiallyCharged ?? false}`,
-            );
-          } catch (billingError) {
-            console.error(
-              `[OpenAI Proxy] Stream billing error: request=${requestId} model=${model.modelId}`,
-              billingError instanceof Error ? { name: billingError.name, message: billingError.message } : billingError
-            );
-            if (!isStreamCanceled()) {
-              if (principal.credentialType !== "session") {
-                sendChunk({ id, object: "chat.completion.chunk", created, model: requestedModel, choices: [],
-                  usage: { ...finalUsage, cost_details: { currency: "USD", status: "failed" } } });
-              } else if (outcome === "complete") {
-                streamErrored = true;
-                safeError(new Error("The response completed, but playground credits could not be settled"));
-              }
-            }
+            const toolCallDelta: OpenAIToolCallDelta = {
+              index: toolIndex,
+              id: toolUse.toolUseId ?? `call_${crypto.randomUUID()}`,
+              type: "function",
+              function: {
+                name: toolUse.name ?? "",
+                arguments: "",
+              },
+            };
+            reasoningCapture?.toolUseStart(blockIndex, toolCallDelta.id!, toolUse.name ?? "");
+            sendDelta({ tool_calls: [toolCallDelta] });
           }
         }
 
-        // Stored reasoning must be findable when the client sends its next request.
-        await storedReasoning;
+        // Handle contentBlockDelta event
+        if (event.contentBlockDelta) {
+          const delta = event.contentBlockDelta.delta;
+          const blockIndex = event.contentBlockDelta.contentBlockIndex ?? 0;
+          reasoningCapture?.delta(blockIndex, delta);
 
-        if (!streamErrored) {
-          if (outcome === "complete" && !isStreamCanceled()) {
-            // Final accounting always precedes DONE; missing metadata is not a zero charge.
-            if (!hasUsageMetadata) {
-              sendChunk({ id, object: "chat.completion.chunk", created, model: requestedModel, choices: [],
-                usage: { ...finalUsage, cost_details: { currency: "USD", status: "unavailable" } } });
-            }
-            safeEnqueue(encoder.encode("data: [DONE]\n\n"));
-          } else if (outcome === "failed") {
-            // A cut-off response ends with an error event instead of DONE, so clients
-            // can tell it from a complete one. OpenAI's SDKs raise it as an APIError.
-            const failure: OpenAIError = { error: streamFailureError(upstreamFailure?.error) };
-            safeEnqueue(encoder.encode(`data: ${JSON.stringify(failure)}\n\n`));
+          // Bedrock thinking-capable models can emit reasoning blocks. Keep
+          // them separate from visible answer text for the model playground.
+          if (delta && "reasoningContent" in delta && delta.reasoningContent) {
+            const reasoning = "text" in delta.reasoningContent ? delta.reasoningContent.text : undefined;
+            if (reasoning) sendDelta({ reasoning_content: reasoning });
           }
-          safeClose();
+
+          // Handle text delta
+          if (delta && "text" in delta && delta.text !== undefined) {
+            sendDelta({ content: delta.text });
+          }
+
+          // Handle toolUse delta (arguments)
+          if (delta && "toolUse" in delta && delta.toolUse) {
+            sendDelta({ tool_calls: [{ index: blockToToolIndex.get(blockIndex) ?? 0, function: { arguments: delta.toolUse.input ?? "" } }] });
+          }
+        }
+
+        // Handle messageStop event
+        if (event.messageStop) {
+          complete = true;
+          stopReason = event.messageStop.stopReason;
+          const additionalFields = event.messageStop.additionalModelResponseFields;
+          refusal = bedrockRefusal(stopReason, additionalFields);
+          logAbnormalStopReason(stopReason, model, requestId, true, refusal);
+          // Every content block is complete: store the reasoning while the stream
+          // finishes, so it is saved before the client can send its next request.
+          // A refused turn must not be sent back, so its reasoning is not stored.
+          if (attempt.replay && reasoningCapture) {
+            const capture = reasoningCapture;
+            const startsNewChain = reportInputTransformations(attempt.replay, additionalFields);
+            if (!refusal) storedReasoning = storeReasoning(attempt.replay, () => capture.finish(), { replayUsed, startsNewChain });
+            reasoningCapture = null;
+          }
+
+          for (const choice of finishChoices(mapStopReason(stopReason), refusal)) sendChunk({ choices: [choice] });
+        }
+
+        // Handle metadata event (contains usage info)
+        if (event.metadata?.usage) {
+          inputTokens = event.metadata.usage.inputTokens ?? 0;
+          outputTokens = event.metadata.usage.outputTokens ?? 0;
+          cacheUsage = extractStreamingCacheUsage(event.metadata);
+          hasUsageMetadata = true;
+          finalUsage = transformUsage(event.metadata.usage);
+          sendChunk({ choices: [], usage: finalUsage });
         }
       }
-    },
-    cancel(reason) {
-      logCancellationOnce(typeof reason === "string" ? reason : "consumer canceled stream");
-      cancelStream(reason);
-    },
+    } catch (error) {
+      upstreamFailure = { error };
+    } finally {
+      clearInterval(heartbeatInterval);
+    }
+
+    // A response is complete once messageStop arrived, whatever happens after it;
+    // a stream that ends or fails before then was cut off by the upstream.
+    if (complete) {
+      if (upstreamFailure) {
+        console.warn(`[OpenAI Proxy] Stream failed after messageStop, response kept: request=${requestId} model=${model.modelId} error=${describeError(upstreamFailure.error)}`);
+      }
+      if (!hasUsageMetadata) {
+        console.warn(`[OpenAI Proxy] Stream completed with no usage metadata: request=${requestId} model=${model.modelId} stop=${stopReason ?? "none"}`);
+      }
+    } else {
+      const events = [...received].map(([type, count]) => `${type}:${count}`).join(",") || "nothing";
+      const reason = upstreamFailure ? describeError(upstreamFailure.error) : "the upstream ended the stream before messageStop";
+      console.error(`[OpenAI Proxy] Stream failed: request=${requestId} model=${model.modelId} after=${elapsed()} received=${events} usage=${hasUsageMetadata ? "reported" : "none"} error=${reason}`);
+    }
+
+    // The upstream charges what it reported, so a cut-off stream is billed too.
+    if (hasUsageMetadata) {
+      try {
+        const unbilled = unbilledRefusal({ refusal, model, hasOutput, outputTokens });
+        const costBreakdown = unbilled ? NO_COST : calculateCostBreakdown({
+          inputTokens,
+          outputTokens,
+          inputPricePerMTok: model.inputPricePerMTok,
+          outputPricePerMTok: model.outputPricePerMTok,
+          cacheReadTokens: cacheUsage.cacheReadTokens,
+          cacheWrite5mTokens: cacheUsage.cacheWrite5mTokens,
+          cacheWrite1hTokens: cacheUsage.cacheWrite1hTokens,
+          cacheReadPricePerMTok: model.cacheReadPricePerMTok ?? undefined,
+          cacheWrite5mPricePerMTok: model.cacheWrite5mPricePerMTok ?? undefined,
+          cacheWrite1hPricePerMTok: model.cacheWrite1hPricePerMTok ?? undefined,
+        });
+
+        const settlement = await deductCredits({
+          userId,
+          amount: costBreakdown.total,
+          type: principal.credentialType === "session" ? "chat" : "api",
+          description: withNote(unbilled, `Streaming chat completion using ${model.modelId}`),
+          settlementId,
+          requestId,
+          apiKeyId: principal.credentialType === "api_key" ? principal.credentialId : undefined,
+          source: principal.credentialType === "session" ? "playground" : "api",
+          modelId: model.modelId,
+          inputTokens,
+          outputTokens,
+          cacheReadTokens: cacheUsage.cacheReadTokens,
+          cacheWrite5mTokens: cacheUsage.cacheWrite5mTokens,
+          cacheWrite1hTokens: cacheUsage.cacheWrite1hTokens,
+          inputCost: costBreakdown.inputCost,
+          outputCost: costBreakdown.outputCost,
+          cacheReadCost: costBreakdown.cacheReadCost,
+          cacheWrite5mCost: costBreakdown.cacheWrite5mCost,
+          cacheWrite1hCost: costBreakdown.cacheWrite1hCost,
+        });
+
+        sendChunk({
+          choices: [],
+          usage: settledUsage(finalUsage, costBreakdown, settlement),
+          ...(principal.credentialType === "session" ? { credit_usage: playgroundCreditUsage(settlement) } : {}),
+        });
+
+        // Log completion/cost for billed streams
+        console.log(
+          `[OpenAI Proxy] Complete: request=${requestId} model=${model.modelId} stop=${stopReason ?? (complete ? "none" : "interrupted")} input=${inputTokens} output=${outputTokens} actualCost=${costBreakdown.total.toFixed(6)} charged=${settlement.creditsCharged.toFixed(6)} balanceAfter=${settlement.balanceAfter.toFixed(6)} partial=${settlement.partiallyCharged}${client.left ? " client=left" : ""}`,
+        );
+      } catch (billingError) {
+        console.error(
+          `[OpenAI Proxy] Stream billing error: request=${requestId} model=${model.modelId}`,
+          billingError instanceof Error ? { name: billingError.name, message: billingError.message } : billingError
+        );
+        if (principal.credentialType !== "session") {
+          sendChunk({ choices: [], usage: { ...finalUsage, cost_details: { currency: "USD", status: "failed" } } });
+        } else if (complete) {
+          client.fail(new Error("The response completed, but playground credits could not be settled"));
+        }
+      }
+    }
+
+    // Stored reasoning must be findable when the client sends its next request.
+    await storedReasoning;
+
+    if (complete) {
+      // Final accounting always precedes DONE; missing metadata is not a zero charge.
+      if (!hasUsageMetadata) {
+        sendChunk({ choices: [], usage: { ...finalUsage, cost_details: { currency: "USD", status: "unavailable" } } });
+      }
+      client.send(encoder.encode("data: [DONE]\n\n"));
+    } else {
+      // A cut-off response ends with an error event instead of DONE, so clients
+      // can tell it from a complete one. OpenAI's SDKs raise it as an APIError.
+      const failure: OpenAIError = { error: streamFailureError(upstreamFailure?.error) };
+      client.send(encoder.encode(`data: ${JSON.stringify(failure)}\n\n`));
+    }
+    client.close();
+  };
+
+  trackCall(readAnswer()).catch((error) => {
+    console.error(`[OpenAI Proxy] Stream failed: request=${requestId} model=${model.modelId}`, error);
+    client.fail(error);
   });
 
-  return new Response(stream, {
+  return new Response(client.body, {
     headers: {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache",

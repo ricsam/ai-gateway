@@ -65,6 +65,17 @@ The text and tool-call fragments before it are only part of an answer. OpenAI's 
 
 A request that cannot reach the upstream at all (a refused, reset or timed-out connection) gets HTTP `503` with code `service_unavailable` and a message that names no upstream address, so retry it with backoff. The gateway logs the details under the request ID.
 
+### When the client leaves
+
+What closing the connection does depends on who serves the model:
+
+- **Google Vertex AI:** the gateway cancels the request. It costs nothing, unless the answer was already complete. So let your Stop button close the connection.
+- **Amazon Bedrock:** the gateway reads the answer to its end and charges [all of it](/docs/credits#stopped-answers), streamed or not. A Stop button saves waiting, not money: limit an answer with `max_completion_tokens` instead. To show what a stopped answer cost, hide the rest of its text but read on, since the usage chunk before `[DONE]` has the cost.
+
+The gateway's playground does both.
+
+Don't let a client give up early either: on Bedrock, a request that times out costs its answer, and the retry costs another one. Give a stream a read timeout of at least 120 seconds: a large prompt can take a while before the answer starts, and from then on heartbeat comments arrive every 5 seconds. A non-streaming response arrives only when the answer is complete, so the timeouts of the client and of every proxy before the gateway must cover all of it. Stream long answers instead.
+
 ## Refusals
 
 A model provider's safety check can refuse a request before any output, partway through an answer, or after a complete tool call. The response is still HTTP `200`. It finishes with `content_filter`, says why in OpenAI's `refusal` field, and adds the provider's details in `stop_details`, a gateway extension:
