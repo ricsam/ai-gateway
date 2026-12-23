@@ -15,7 +15,7 @@ helm search repo ai-gateway/ai-gateway
 The chart pins the public multi-platform image containing this release's application changes:
 
 ```text
-ghcr.io/ricsam/ai-gateway:sha-d14db8a32f2b2ea4d423a3cfeedc77676a5dc354
+ghcr.io/ricsam/ai-gateway:sha-0810651122933b68e927328b95c9931c3ff8e3b2
 ```
 
 Every image publish creates an immutable `sha-<full-commit-sha>` tag. Git tags pushed directly to GitHub are published with the same name. Override `image.tag` only to select another build; chart `appVersion` identifies its default application build.
@@ -43,6 +43,18 @@ kubectl -n ai-gateway exec -it deploy/ai-gateway-ai-gateway -- aigctl setup init
 ```
 
 Inside the container aigctl uses the pod's own database access, so anyone allowed to exec into the gateway's pods can administer it. See [Management CLI](https://github.com/ricsam/ai-gateway/blob/main/docs/administration/cli.mdx).
+
+## Upgrading to 0.1.28
+
+This release adds no database migration; upgrading from 0.1.25 or later needs no special steps. From 0.1.22 through 0.1.24, the pre-upgrade migration Job also applies the 0.1.25 migration `0010_self_healing_credit_aggregates`, and from 0.1.19 through 0.1.21 the 0.1.22 migration `0009_vertex_ai` too, both described below, and the notes for earlier releases still apply.
+
+- **Stopped answers of Bedrock models cost the whole answer.** Until now, a streamed answer cost nothing when its client left before the end: someone pressed Stop, a timeout struck or the connection broke. (Only the native `invoke-stream` endpoint charged the input.) Now the gateway reads such an answer to its end and charges all of it, including the part that the client never received, because Bedrock reports what an answer used only then. So these requests appear in the usage history for the first time. Non-streaming answers were always charged in full. To limit what an answer can cost, set an output limit such as `max_completion_tokens`. See [Stopped answers](https://github.com/ricsam/ai-gateway/blob/main/docs/credits.mdx#stopped-answers).
+- **Stopped answers of Vertex AI models stay free.** When the client leaves before the answer is complete, the gateway cancels the request and charges nothing.
+- **Check your clients' timeouts.** With a Bedrock model, a request that times out at the client now costs its answer, and the retry costs another one. Log lines with `Client left` and `client=left` show which requests lost their client, and after how long. See [When the client leaves](https://github.com/ricsam/ai-gateway/blob/main/docs/chat-completions.mdx#when-the-client-leaves).
+- **The gateway finishes its answers before it stops.** Earlier releases ended every running answer at once when a pod was replaced. Now a pod that gets `SIGTERM` takes no new requests, finishes and charges the answers that are running, and then ends. The chart's new value `terminationGracePeriodSeconds` allows it an hour. Most answers take minutes, but an old pod can stay in `Terminating` for that long, and a drain of its node waits for it. The pods that this upgrade replaces still run the earlier release, so they end their answers at once. See [Rolling updates and running answers](https://github.com/ricsam/ai-gateway/blob/main/docs/deployment/helm.mdx#rolling-updates-and-running-answers), and [Shutdown](https://github.com/ricsam/ai-gateway/blob/main/docs/operations/production.mdx#shutdown) for Docker, which allows 10 seconds by default.
+- **The playground's Stop says what it costs.** It cancels an answer from Vertex AI. An answer from Bedrock is finished without showing the rest of it, and its cost appears when it's done.
+- **Native streams that end in an error.** An error after the last event of a `converse-stream` or `invoke-stream` response no longer breaks the response off: the answer is delivered and charged.
+- **Log lines.** `Client left, reading the answer to its end:`, `Client left, answer canceled and not charged:` and `Client left before the request was sent:` replace `Stream canceled:` and `Request canceled:`. The `Complete:` line of an answer whose client left ends with `client=left`; `stop=canceled` is gone. `Stream failed:` now covers the native endpoints too.
 
 ## Upgrading to 0.1.27
 

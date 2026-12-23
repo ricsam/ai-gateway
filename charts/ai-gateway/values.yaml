@@ -1,7 +1,7 @@
 replicaCount: 1
 image:
   repository: ghcr.io/ricsam/ai-gateway
-  tag: sha-d14db8a32f2b2ea4d423a3cfeedc77676a5dc354
+  tag: sha-0810651122933b68e927328b95c9931c3ff8e3b2
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 nameOverride: ""
@@ -42,6 +42,9 @@ postgresql:
     size: 10Gi
     storageClass: rook-ceph-block
 migration: { enabled: true, backoffLimit: 3 }
+# How long, in seconds, a pod that is replaced may finish and charge its running answers before Kubernetes kills it
+# (docs/deployment/helm.mdx#rolling-updates-and-running-answers). It ends as soon as they are done.
+terminationGracePeriodSeconds: 3600
 serviceAccount:
   create: true
   name: ""
