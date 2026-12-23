@@ -228,6 +228,8 @@ export async function handleOpenAIProxy(
     return errorResponse(admission.message, "invalid_request_error", 402, admission.code);
   }
 
+  // The request ID is for tracing, and a client can send the same one again. The call is settled under an ID of its own.
+  const settlementId = crypto.randomUUID();
   const suppliedRequestId = request.headers.get("x-request-id")?.trim();
   const requestId = suppliedRequestId && /^[A-Za-z0-9._:-]{1,128}$/.test(suppliedRequestId)
     ? suppliedRequestId
@@ -278,7 +280,7 @@ export async function handleOpenAIProxy(
   // Vertex AI models take OpenAI's format; their path builds, sends and bills the request.
   if (model.provider === "vertex") {
     try {
-      return await handleVertexChatCompletion({ body, model, alias: resolved.alias, principal, requestId, remoteImages, signal: request.signal });
+      return await handleVertexChatCompletion({ body, model, alias: resolved.alias, principal, requestId, settlementId, remoteImages, signal: request.signal });
     } catch (error) {
       if (error instanceof ImageInputError) {
         return errorResponse(error.message, "invalid_request_error", 400, error.code, error.param ?? null);
@@ -344,10 +346,10 @@ export async function handleOpenAIProxy(
     const bedrockClient = await getBedrockClient(modelInfo.region);
     if (body.stream === true) {
       // 8. Streaming request
-      return await handleStreamingRequest(attempt, modelInfo, principal, body.model, requestId, bedrockClient, request.signal);
+      return await handleStreamingRequest(attempt, modelInfo, principal, body.model, requestId, settlementId, bedrockClient, request.signal);
     } else {
       // 9. Non-streaming request
-      return await handleNonStreamingRequest(attempt, modelInfo, principal, body.model, requestId, bedrockClient);
+      return await handleNonStreamingRequest(attempt, modelInfo, principal, body.model, requestId, settlementId, bedrockClient);
     }
   } catch (error) {
     const streaming = body.stream === true;
@@ -371,6 +373,7 @@ async function handleNonStreamingRequest(
   principal: ProxyPrincipal,
   requestedModel: string,
   requestId: string,
+  settlementId: string,
   bedrockClient: BedrockRuntimeClient
 ): Promise<Response> {
   const userId = principal.userId;
@@ -430,6 +433,7 @@ async function handleNonStreamingRequest(
       amount: costBreakdown.total,
       type: principal.credentialType === "session" ? "chat" : "api",
       description: withNote(unbilled, `Chat completion using ${model.modelId}`),
+      settlementId,
       requestId,
       apiKeyId: principal.credentialType === "api_key" ? principal.credentialId : undefined,
       source: principal.credentialType === "session" ? "playground" : "api",
@@ -487,6 +491,7 @@ async function handleStreamingRequest(
   principal: ProxyPrincipal,
   requestedModel: string,
   requestId: string,
+  settlementId: string,
   bedrockClient: BedrockRuntimeClient,
   requestSignal: AbortSignal
 ): Promise<Response> {
@@ -923,6 +928,7 @@ async function handleStreamingRequest(
               amount: costBreakdown.total,
               type: principal.credentialType === "session" ? "chat" : "api",
               description: withNote(unbilled, `Streaming chat completion using ${model.modelId}`),
+              settlementId,
               requestId,
               apiKeyId: principal.credentialType === "api_key" ? principal.credentialId : undefined,
               source: principal.credentialType === "session" ? "playground" : "api",

@@ -93,7 +93,7 @@ try {
   const otherKey = await fixture("other", 999, 0);
   available(await usage(key, "opening"), { opening_balance: 150, effective_budget: 150, top_ups: 0 });
   await addCredits({ userId: "owner", amount: 100, type: "admin_adjustment", description: "Top up" });
-  await deductCredits({ userId: "owner", amount: 163.22, type: "api", description: "Metered", inputTokens: 11, outputTokens: 7 });
+  await deductCredits({ userId: "owner", amount: 163.22, type: "api", description: "Metered", settlementId: crypto.randomUUID(), inputTokens: 11, outputTokens: 7 });
   const topped = await usage(key, "top_up_and_spend");
   available(topped, { opening_balance: 150, top_ups: 100, effective_budget: 250, remaining: 86.78, metered_spend: 163.22 });
   assert.ok(Math.abs(topped.budget.percent_used - 65.288) < 1e-10);
@@ -118,7 +118,7 @@ try {
   available(await usage(key, "reset_removes"), { top_ups: 200, reset_removals: 100, remaining: 200, metered_spend: 163.22, effective_budget: 363.22 });
   await resetCredits(); // Zero-delta resets are valid, not duplicate grants.
   available(await usage(key), { effective_budget: 363.22, reset_removals: 100 });
-  const settlement = await deductCredits({ userId: "owner", amount: 500, type: "api", description: "Exhaust balance" });
+  const settlement = await deductCredits({ userId: "owner", amount: 500, type: "api", description: "Exhaust balance", settlementId: crypto.randomUUID() });
   assert.equal(settlement.creditsCharged, 200);
   available(await usage(key, "exhausted"), { remaining: 0, effective_budget: 363.22, metered_spend: 363.22, percent_used: 100 });
   const zeroKey = await fixture("zero", 0, 0);
@@ -185,7 +185,7 @@ try {
   }
   // Existing sub-1e-8 writer rounding is not silently accepted as funding.
   const roundingKey = await fixture("rounding", 1, 0);
-  await deductCredits({ userId: "rounding", amount: 0.000000005, type: "api", description: "Rounding boundary" });
+  await deductCredits({ userId: "rounding", amount: 0.000000005, type: "api", description: "Rounding boundary", settlementId: crypto.randomUUID() });
   assert.equal((await usage(roundingKey, "rounding_drift")).budget.reason, "ledger_balance_mismatch");
 
   // Real HTTP checks for missing/invalid/insufficient scopes. No management key required.
@@ -221,7 +221,7 @@ try {
     }
     assert.ok(waiting, "snapshot query must reach the gate");
     await addCredits({ userId: "concurrent", amount: 100, type: "admin_adjustment", description: "Concurrent top up" });
-    await deductCredits({ userId: "concurrent", amount: 163.22, type: "api", description: "Concurrent settlement" });
+    await deductCredits({ userId: "concurrent", amount: 163.22, type: "api", description: "Concurrent settlement", settlementId: crypto.randomUUID() });
     await gate.query("SELECT pg_advisory_unlock($1)", [gateId]);
     const old = (await pending).rows[0];
     assert.equal(Number(old.balance), 150);
@@ -259,7 +259,7 @@ try {
   const writes = (async () => {
     for (let i = 0; i < 20; i++) {
       await addCredits({ userId: "stress", amount: 2, type: "admin_adjustment", description: "Stress top up" });
-      await deductCredits({ userId: "stress", amount: 1, type: "api", description: "Stress settlement" });
+      await deductCredits({ userId: "stress", amount: 1, type: "api", description: "Stress settlement", settlementId: crypto.randomUUID() });
     }
   })();
   for (let i = 0; i < 30; i++) {

@@ -61,7 +61,7 @@ Commands cover first-boot setup, users and passwords, inference and management k
 | `POST` | `/api/gateway/bedrock/converse` | `ai.invoke` |
 | `POST` | `/api/gateway/bedrock/converse-stream` | `ai.invoke` |
 
-`/v1/chat/completions` serves Bedrock models and Google Vertex AI models (such as Gemini 4 Neon on the EU endpoint), which use Vertex AI's OpenAI-compatible endpoint with an API key bound to a service account; the gateway keeps Gemini's tool-call thought signatures for clients that drop them. See [Google Vertex AI](docs/administration/vertex-ai.mdx). The four native compatibility endpoints serve Bedrock models only and retain Bedrock request/response shapes, managed prompt caching, raw NDJSON/binary streaming, cancellation, and metered settlement. Send a stable `X-Request-ID` when a client may retry a completed request; settlement receipts make the same request ID exactly-once. The OpenAI endpoint accepts the same header.
+`/v1/chat/completions` serves Bedrock models and Google Vertex AI models (such as Gemini 4 Neon on the EU endpoint), which use Vertex AI's OpenAI-compatible endpoint with an API key bound to a service account; the gateway keeps Gemini's tool-call thought signatures for clients that drop them. See [Google Vertex AI](docs/administration/vertex-ai.mdx). The four native compatibility endpoints serve Bedrock models only and retain Bedrock request/response shapes, managed prompt caching, raw NDJSON/binary streaming, cancellation, and metered settlement. Send an `X-Request-ID` to trace a request in its response, the log and the ledger. It has no effect on charging: every request is charged for its own usage, a retry included. The OpenAI endpoint accepts the same header.
 
 The OpenAI endpoint accepts images as base64 data URLs or public `http(s)` URLs (downloaded under an SSRF-restricted policy that administrators can turn off in Admin → Branding & providers → Inference), including images inside tool results. `reasoning_effort` (`none` through `max`) maps to Claude adaptive thinking with `output_config.effort`, Claude thinking budgets, Nova 2 `reasoningConfig`, gpt-oss `reasoning_effort`, or the Gemini thinking level on Vertex AI according to each model's reasoning control, and models can define a default effort. See [Chat Completions](docs/chat-completions.mdx).
 
@@ -172,6 +172,7 @@ bun run db:migrate
 TIMESCALE_ADMIN_URL=postgres://... bun run timescale:verify
 TIMESCALE_ADMIN_URL=postgres://... bun run users:verify-access
 TIMESCALE_ADMIN_URL=postgres://... bun run ledger:verify
+TIMESCALE_ADMIN_URL=postgres://... bun run charging:verify
 TIMESCALE_ADMIN_URL=postgres://... bun run throughput:verify
 TIMESCALE_ADMIN_URL=postgres://... bun run reasoning:verify
 TIMESCALE_ADMIN_URL=postgres://... bun run cli:verify

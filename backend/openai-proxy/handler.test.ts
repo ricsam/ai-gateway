@@ -576,6 +576,71 @@ describe("OpenAI-compatible handler", () => {
   });
 });
 
+describe("request IDs", () => {
+  const CLAUDE = "global.anthropic.claude-opus-4-7";
+  const GEMINI = "google/gemini-4-neon";
+  const STREAMED = ["streamed chat (Bedrock)", "streamed chat (Vertex AI)", "converse-stream", "invoke-stream"] as const;
+  const PATHS = ["chat (Bedrock)", "chat (Vertex AI)", "converse", "invoke", ...STREAMED] as const;
+  type Path = typeof PATHS[number];
+  const answer = { role: "assistant", content: "Done." };
+
+  /** Send a request whose answer reports 2 input and 3 output tokens. */
+  function send(path: Path, requestId?: string): Promise<Response> {
+    const vertex = path.includes("Vertex");
+    const stream = path.startsWith("streamed");
+    modelRow = vertex ? model({ modelId: GEMINI, provider: "vertex" }) : model();
+    const usage = { inputTokens: 2, outputTokens: 3, totalTokens: 5 };
+    converseOutput = path === "invoke" ? { body: new TextEncoder().encode('{"content":[{"type":"text","text":"Done."}],"usage":{"input_tokens":2,"output_tokens":3}}') }
+      : { output: { message: { role: "assistant", content: [{ text: "Done." }] } }, stopReason: "end_turn", usage };
+    streamEvents = [{ contentBlockDelta: { contentBlockIndex: 0, delta: { text: "Done." } } }, { messageStop: { stopReason: "end_turn" } }, { metadata: { usage } }];
+    invokeEvents = [{ type: "message_start", message: { usage: { input_tokens: 2, output_tokens: 1 } } }, { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 3 } }];
+    const vertexUsage = { prompt_tokens: 2, completion_tokens: 3, total_tokens: 5 };
+    vertexAnswer = stream ? [{ choices: [{ index: 0, delta: answer, finish_reason: "stop" }], usage: vertexUsage }] : { choices: [{ index: 0, message: answer, finish_reason: "stop" }], usage: vertexUsage };
+    const request = (body: unknown) => new Request("https://gateway.test/", { method: "POST", headers: requestId === undefined ? {} : { "x-request-id": requestId }, body: JSON.stringify(body) });
+    if (path.includes("chat")) return handleOpenAIProxy(request({ model: vertex ? GEMINI : CLAUDE, stream, messages: [{ role: "user", content: "Hi" }] }));
+    return handleBedrockProxy(request({ modelId: CLAUDE, messages: [{ role: "user", content: [{ text: "Hi" }] }], body: { max_tokens: 50, messages: [{ role: "user", content: "Hi" }] } }), path as "converse");
+  }
+
+  /** The request ID an answer has: a chat completion's ID, or the native endpoints' header. */
+  async function answered(path: Path, response: Response): Promise<string> {
+    expect(response.status).toBe(200);
+    const text = await response.text();
+    if (!path.includes("chat")) return response.headers.get("x-request-id")!;
+    return JSON.parse(path.startsWith("streamed") ? text.split("\n\n").find((frame) => frame.startsWith("data: {"))!.slice(6) : text).id;
+  }
+
+  for (const path of PATHS) {
+    test(`${path}: every request is settled, under an ID of the gateway's own`, async () => {
+      const answers = [await answered(path, await send(path, "job-842")), await answered(path, await send(path, "job-842"))];
+      answers.push(...await Promise.all(Array.from({ length: 4 }, async () => answered(path, await send(path, "job-842")))));
+      expect(answers).toEqual(Array(6).fill("job-842"));
+      // The client's ID stays on each ledger event.
+      expect(settlements).toHaveLength(6);
+      for (const settlement of settlements) expect(settlement).toMatchObject({ requestId: "job-842", inputTokens: 2, outputTokens: 3, settlementId: expect.stringMatching(/^[0-9a-f-]{36}$/) });
+      expect(new Set(settlements.map((settlement) => settlement.settlementId)).size).toBe(6);
+    });
+
+    test(`${path}: a request without an ID gets one, which is not the settlement's`, async () => {
+      const id = await answered(path, await send(path));
+      expect(settlements).toMatchObject([{ requestId: id }]);
+      expect(settlements[0]!.settlementId).not.toBe(id);
+    });
+  }
+
+  for (const path of STREAMED) {
+    test(`${path}: a client that leaves during the settlement is charged once`, async () => {
+      let release!: () => void;
+      settlementGate = new Promise<void>((resolve) => { release = resolve; });
+      const response = await send(path, "job-842");
+      while (!settlements.length) await Bun.sleep(1);
+      await response.body!.cancel();
+      release();
+      await Bun.sleep(5);
+      expect(settlements).toHaveLength(1);
+    });
+  }
+});
+
 describe("reasoning replay through the OpenAI-compatible handler", () => {
   const OPUS_55 = "eu.anthropic.claude-opus-5-5";
   const BINDING_BETA = "thinking-binding-controls-2026-08-01";

@@ -131,8 +131,8 @@ try {
   assert.ok((await management(`/users/${banked.id}`)).data.monthlyCreditsAppliedAt, "the run records when it applied monthly credits");
 
   const { checkCreditAdmission, deductCredits } = await import("../backend/credit-service");
-  await deductCredits({ userId: resetter.id, amount: 40, type: "api", description: "Verify usage" });
-  await deductCredits({ userId: growing.id, amount: 6.78, type: "api", description: "Verify usage" });
+  await deductCredits({ userId: resetter.id, amount: 40, type: "api", description: "Verify usage", settlementId: crypto.randomUUID() });
+  await deductCredits({ userId: growing.id, amount: 6.78, type: "api", description: "Verify usage", settlementId: crypto.randomUUID() });
   assert.deepEqual(await runMonthlyCredits(), { usersReset: 2, usersRolledOver: 0, usersSkipped: 3 }, "a second run in the month resets again but grants no second rollover");
   assert.deepEqual(await Promise.all([resetter.id, growing.id, banked.id].map((id) => balance(id))), ["100.00000000", "180.00000000", "600.00000000"]);
   assert.equal((await monthlyEvents(growing.id)).length, 1);
@@ -195,20 +195,20 @@ try {
   }
   await management(`/users/${limited.id}`, "PATCH", { creditBalance: 980 });
   assert.deepEqual(await checkCreditAdmission(limited.id), { ok: true });
-  const first = await deductCredits({ userId: limited.id, amount: 299.99, type: "api", description: "Verify usage" });
+  const first = await deductCredits({ userId: limited.id, amount: 299.99, type: "api", description: "Verify usage", settlementId: crypto.randomUUID() });
   assert.deepEqual([first.creditsCharged, first.partiallyCharged], [299.99, false]);
   assert.equal(await balance(limited.id), "680.01000000");
   assert.deepEqual(await checkCreditAdmission(limited.id), { ok: true }, "$0.01 of the limit is left");
-  const crossingId = `verify-crossing-${runId}`;
-  const crossing = await deductCredits({ userId: limited.id, amount: 5, type: "api", description: "Verify usage", requestId: crossingId });
+  const crossingId = crypto.randomUUID();
+  const crossing = await deductCredits({ userId: limited.id, amount: 5, type: "api", description: "Verify usage", settlementId: crossingId });
   assert.deepEqual([crossing.actualCost, crossing.creditsCharged, crossing.partiallyCharged], [5, 0.01, true], "a charge never passes the monthly spend limit");
   assert.equal(await balance(limited.id), "680.00000000", "the rest of the balance is kept");
-  const retried = await deductCredits({ userId: limited.id, amount: 5, type: "api", description: "Verify usage", requestId: crossingId });
-  assert.deepEqual([retried.creditsCharged, retried.balanceAfter, retried.partiallyCharged], [0.01, 680, true], "a retried request ID is not charged again");
+  const retried = await deductCredits({ userId: limited.id, amount: 5, type: "api", description: "Verify usage", settlementId: crossingId });
+  assert.deepEqual([retried.creditsCharged, retried.balanceAfter, retried.partiallyCharged], [0.01, 680, true], "a call is settled once");
   const resetsOn = range.endExclusive.toISOString().slice(0, 10);
   const refusal = { ok: false, code: "monthly_spend_limit_reached", message: `Monthly spend limit of $300.00 reached; it resets on ${resetsOn} (UTC)` };
   assert.deepEqual(await checkCreditAdmission(limited.id), refusal);
-  assert.equal((await deductCredits({ userId: limited.id, amount: 1, type: "api", description: "Verify usage" })).creditsCharged, 0);
+  assert.equal((await deductCredits({ userId: limited.id, amount: 1, type: "api", description: "Verify usage", settlementId: crypto.randomUUID() })).creditsCharged, 0);
 
   const { handleCredits, handlePublicChatCompletions, handleUsage } = await import("../backend/public-api");
   const { handleBedrockProxy } = await import("../backend/bedrock-proxy");
@@ -283,7 +283,7 @@ try {
 
   // Concurrent settlements never charge more than the limit together.
   const burst = await createUser("burst", { creditBalance: 1000, monthlySpendLimit: 100 });
-  const settlements = await Promise.all(Array.from({ length: 25 }, () => deductCredits({ userId: burst.id, amount: 10, type: "api", description: "Verify burst" })));
+  const settlements = await Promise.all(Array.from({ length: 25 }, () => deductCredits({ userId: burst.id, amount: 10, type: "api", description: "Verify burst", settlementId: crypto.randomUUID() })));
   assert.equal(settlements.reduce((sum, settlement) => sum + settlement.creditsCharged, 0), 100);
   assert.equal(settlements.filter((settlement) => settlement.partiallyCharged).length, 15);
   assert.equal(await balance(burst.id), "900.00000000");

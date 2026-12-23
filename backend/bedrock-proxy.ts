@@ -108,6 +108,7 @@ async function settle(params: {
   principal: ProxyPrincipal;
   endpoint: BedrockProxyEndpoint;
   requestId: string;
+  settlementId: string;
   model: ModelInfo;
   inputTokens: number;
   outputTokens: number;
@@ -123,6 +124,7 @@ async function settle(params: {
     amount: breakdown.total,
     type: "api",
     description: withNote(unbilled, `Bedrock ${params.endpoint} call to ${params.model.modelId}`),
+    settlementId: params.settlementId,
     requestId: params.requestId,
     apiKeyId: params.principal.credentialType === "api_key" ? params.principal.credentialId : undefined,
     source: "api",
@@ -172,6 +174,8 @@ export async function handleBedrockProxy(request: Request, endpoint: BedrockProx
     region: model.region,
     reasoningMode: model.reasoningMode,
   };
+  // The request ID is for tracing, and a client can send the same one again. The call is settled under an ID of its own.
+  const settlementId = crypto.randomUUID();
   const requestId = request.headers.get("x-request-id")?.trim() || crypto.randomUUID();
 
   try {
@@ -184,24 +188,24 @@ export async function handleBedrockProxy(request: Request, endpoint: BedrockProx
     }
     const client = await getBedrockClient(model.region);
     switch (endpoint) {
-      case "converse": return await handleConverse(body, modelInfo, auth.principal, requestId, client);
-      case "converse-stream": return await handleConverseStream(body, modelInfo, auth.principal, requestId, client, request.signal);
-      case "invoke": return await handleInvoke(body, modelInfo, auth.principal, requestId, client);
-      case "invoke-stream": return await handleInvokeStream(body, modelInfo, auth.principal, requestId, client, request.signal);
+      case "converse": return await handleConverse(body, modelInfo, auth.principal, requestId, settlementId, client);
+      case "converse-stream": return await handleConverseStream(body, modelInfo, auth.principal, requestId, settlementId, client, request.signal);
+      case "invoke": return await handleInvoke(body, modelInfo, auth.principal, requestId, settlementId, client);
+      case "invoke-stream": return await handleInvokeStream(body, modelInfo, auth.principal, requestId, settlementId, client, request.signal);
     }
   } catch (error) {
     return mapError(error, { requestId, modelId: model.modelId, endpoint });
   }
 }
 
-async function handleConverse(body: ProxyBody, model: ModelInfo, principal: ProxyPrincipal, requestId: string, client: BedrockRuntimeClient): Promise<Response> {
+async function handleConverse(body: ProxyBody, model: ModelInfo, principal: ProxyPrincipal, requestId: string, settlementId: string, client: BedrockRuntimeClient): Promise<Response> {
   const { modelId, ...rest } = body;
   let input = { modelId, ...rest } as ConverseCommandInput;
   if (model.managedCache) input = addConverseCachePoints(input);
   const output = await client.send(new ConverseCommand(input));
   const cache = extractConverseCacheUsage(output.usage);
   await settle({
-    principal, endpoint: "converse", requestId, model, cache,
+    principal, endpoint: "converse", requestId, settlementId, model, cache,
     inputTokens: output.usage?.inputTokens ?? 0,
     outputTokens: output.usage?.outputTokens ?? 0,
     refusal: bedrockRefusal(output.stopReason, output.additionalModelResponseFields),
@@ -210,7 +214,7 @@ async function handleConverse(body: ProxyBody, model: ModelInfo, principal: Prox
   return Response.json(output, { headers: { "x-request-id": requestId } });
 }
 
-async function handleInvoke(body: ProxyBody, model: ModelInfo, principal: ProxyPrincipal, requestId: string, client: BedrockRuntimeClient): Promise<Response> {
+async function handleInvoke(body: ProxyBody, model: ModelInfo, principal: ProxyPrincipal, requestId: string, settlementId: string, client: BedrockRuntimeClient): Promise<Response> {
   const { modelId, body: requestBody, ...rest } = body;
   const transformed = model.managedCache && requestBody && typeof requestBody === "object"
     ? addInvokeCacheControl(requestBody as AnthropicInvokeBody)
@@ -234,7 +238,7 @@ async function handleInvoke(body: ProxyBody, model: ModelInfo, principal: ProxyP
   } catch {
     // Non-JSON provider responses retain the historical byte-based estimate.
   }
-  await settle({ principal, endpoint: "invoke", requestId, model, inputTokens, outputTokens, cache, refusal, hasOutput });
+  await settle({ principal, endpoint: "invoke", requestId, settlementId, model, inputTokens, outputTokens, cache, refusal, hasOutput });
   return new Response(responseBytes, {
     headers: {
       "content-type": output.contentType ?? "application/json",
@@ -317,7 +321,7 @@ function streamResponse(params: {
   });
 }
 
-async function handleConverseStream(body: ProxyBody, model: ModelInfo, principal: ProxyPrincipal, requestId: string, client: BedrockRuntimeClient, signal: AbortSignal): Promise<Response> {
+async function handleConverseStream(body: ProxyBody, model: ModelInfo, principal: ProxyPrincipal, requestId: string, settlementId: string, client: BedrockRuntimeClient, signal: AbortSignal): Promise<Response> {
   const { modelId, ...rest } = body;
   let input = { modelId, ...rest } as ConverseCommandInput;
   if (model.managedCache) input = addConverseCachePoints(input);
@@ -342,13 +346,13 @@ async function handleConverseStream(body: ProxyBody, model: ModelInfo, principal
     },
     async onFinish(state) {
       if (!state.unexpectedError && (state.completed || (state.canceled && state.hasUsage))) {
-        await settle({ principal, endpoint: "converse-stream", requestId, model, ...state });
+        await settle({ principal, endpoint: "converse-stream", requestId, settlementId, model, ...state });
       }
     },
   });
 }
 
-async function handleInvokeStream(body: ProxyBody, model: ModelInfo, principal: ProxyPrincipal, requestId: string, client: BedrockRuntimeClient, signal: AbortSignal): Promise<Response> {
+async function handleInvokeStream(body: ProxyBody, model: ModelInfo, principal: ProxyPrincipal, requestId: string, settlementId: string, client: BedrockRuntimeClient, signal: AbortSignal): Promise<Response> {
   const { modelId, body: requestBody, ...rest } = body;
   const transformed = model.managedCache && requestBody && typeof requestBody === "object"
     ? addInvokeCacheControl(requestBody as AnthropicInvokeBody)
@@ -388,7 +392,7 @@ async function handleInvokeStream(body: ProxyBody, model: ModelInfo, principal: 
         state.outputTokens = Math.ceil(streamedBytes / 4);
       }
       if (!state.unexpectedError && (state.completed || (state.canceled && state.hasUsage))) {
-        await settle({ principal, endpoint: "invoke-stream", requestId, model, ...state });
+        await settle({ principal, endpoint: "invoke-stream", requestId, settlementId, model, ...state });
       }
     },
   });

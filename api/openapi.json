@@ -203,7 +203,7 @@
         "name": "X-Request-ID",
         "in": "header",
         "required": false,
-        "description": "Stable ID for exactly-once credit settlement across retries.",
+        "description": "An ID of your own, to trace the request in its response, the gateway's log and the ledger. It has no effect on charging: a retry is charged as another request, also with the same ID.",
         "schema": { "type": "string", "pattern": "^[A-Za-z0-9._:-]{1,128}$" }
       }
     },

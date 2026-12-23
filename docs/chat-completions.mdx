@@ -304,6 +304,6 @@ As a gateway extension, a `tool` message may carry an array of text and image pa
 }
 ```
 
-## Safe retries
+## Request IDs and retries
 
-Supply a stable `X-Request-ID` for a logical request that may be retried after an uncertain client outcome. A settlement receipt makes charging exactly-once for that ID. See [Credits and usage](/docs/credits#exactly-once-request-ids).
+Send an ID of your own in `X-Request-ID` to trace a request. It becomes the completion's `id`, and the gateway's log lines and the ledger have it too. The ID has no effect on charging: a retry is another request and is charged as one, also with the same ID. See [Request IDs](/docs/credits#request-ids).
