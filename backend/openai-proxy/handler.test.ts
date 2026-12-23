@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
-import { ConverseStreamCommand, InvokeModelWithResponseStreamCommand, type ConverseCommandInput } from "@aws-sdk/client-bedrock-runtime";
+import { ConverseStreamCommand, InvokeModelWithResponseStreamCommand, type ContentBlock, type ConverseCommandInput, type ConverseStreamOutput } from "@aws-sdk/client-bedrock-runtime";
 import type { CapturedReasoning, ReplayEntry } from "./transform/reasoning-replay";
+import { transformStream } from "./transform/stream";
 
 // The handler's persistence, authentication, billing, settings, and AWS client
 // dependencies are replaced so the full request pipeline runs in memory.
@@ -18,6 +19,8 @@ let admission: { ok: true } | { ok: false; code: string; message: string } = { o
 let sent: Array<{ streaming: boolean; input: ConverseCommandInput }> = [];
 let converseOutput: unknown;
 let streamEvents: unknown[] = [];
+/** What InvokeModelWithResponseStream answers: Claude's own events. */
+let invokeEvents: unknown[] = [];
 let userId = "user-1234567890";
 /** Bedrock rejects a request (when sent, or as the stream's first event) if this returns an error. */
 let rejectRequest: ((input: ConverseCommandInput) => Error | undefined) | undefined;
@@ -47,12 +50,15 @@ mock.module("../proxy-auth", () => {
 mock.module("../credit-service", () => ({
   checkBalance: async () => 100,
   checkCreditAdmission: async () => admission,
+  NO_COST: { total: 0, inputCost: 0, outputCost: 0, cacheReadCost: 0, cacheWrite5mCost: 0, cacheWrite1hCost: 0 },
   calculateCostBreakdown: () => ({ total: 0.01, inputCost: 0.001, outputCost: 0.002, cacheReadCost: 0.003, cacheWrite5mCost: 0.0015, cacheWrite1hCost: 0.0025 }),
   deductCredits: async (input: Record<string, unknown>) => {
     settlements.push(input);
     await settlementGate;
     if (settlementFails) throw new Error("test settlement failure");
-    return { actualCost: 0.01, creditsCharged: charged, balanceAfter: 100 - charged, partiallyCharged: charged < 0.01 };
+    const actualCost = input.amount as number;
+    const creditsCharged = Math.min(charged, actualCost);
+    return { actualCost, creditsCharged, balanceAfter: 100 - creditsCharged, partiallyCharged: creditsCharged < actualCost };
   },
 }));
 mock.module("../config-service", () => ({
@@ -80,7 +86,10 @@ mock.module("../bedrock", () => ({
     send: async (command: { input: ConverseCommandInput }) => {
       const streaming = command instanceof ConverseStreamCommand;
       sent.push({ streaming, input: command.input });
-      if (command instanceof InvokeModelWithResponseStreamCommand) return { body: (async function* () { yield { chunk: { bytes: new TextEncoder().encode('{"type":"message_stop"}') } }; })() };
+      if (command instanceof InvokeModelWithResponseStreamCommand) {
+        const events = invokeEvents;
+        return { body: (async function* () { for (const event of events) yield { chunk: { bytes: new TextEncoder().encode(JSON.stringify(event)) } }; })() };
+      }
       const rejection = rejectRequest?.(command.input);
       if (rejection && !(streaming && rejectInStream)) throw rejection;
       if (!streaming) return converseOutput;
@@ -93,6 +102,25 @@ mock.module("../bedrock", () => ({
       })() };
     },
   }),
+}));
+
+// Vertex AI answers with this body, or streams these events.
+let vertexAnswer: unknown;
+let vertexRequests: Array<Record<string, unknown>> = [];
+let savedSignatures: Array<[string, string]> = [];
+const vertexModule = await import("../vertex");
+mock.module("../vertex", () => ({
+  ...vertexModule,
+  getVertexTarget: async () => ({ url: "https://vertex.test/chat/completions", apiKey: "key", projectId: "project", location: "eu" }),
+  sendVertexChatCompletion: async (_target: unknown, request: Record<string, unknown>) => {
+    vertexRequests.push(request);
+    if (!Array.isArray(vertexAnswer)) return Response.json(vertexAnswer);
+    return new Response([...vertexAnswer.map((event) => JSON.stringify(event)), "[DONE]"].map((data) => `data: ${data}\n\n`).join(""));
+  },
+}));
+mock.module("../thought-signature-store", () => ({
+  loadThoughtSignatures: async () => new Map(),
+  saveThoughtSignatures: async (_scope: unknown, signatures: Map<string, string>) => { savedSignatures.push(...signatures); },
 }));
 
 const { handleOpenAIProxy } = await import("./handler");
@@ -125,6 +153,7 @@ beforeEach(() => {
   sent = [];
   // A complete stream: only messageStop completes a response.
   streamEvents = [{ messageStart: { role: "assistant" } }, { messageStop: { stopReason: "end_turn" } }];
+  invokeEvents = [{ type: "message_stop" }];
   streamFailure = undefined;
   settlements = [];
   settlementFails = false;
@@ -138,6 +167,8 @@ beforeEach(() => {
   replayRows = [];
   replayStoreFails = false;
   replaySaveGate = undefined;
+  vertexRequests = [];
+  savedSignatures = [];
   converseOutput = {
     output: { message: { role: "assistant", content: [
       { reasoningContent: { reasoningText: { text: "Looking at the image.", signature: "sig" } } },
@@ -600,7 +631,7 @@ describe("reasoning replay through the OpenAI-compatible handler", () => {
         output_config: { effort: "max" },
         anthropic_beta: [BINDING_BETA],
       });
-      expect(sent[0]!.input.additionalModelResponseFieldPaths).toEqual(["/input_transformations"]);
+      expect(sent[0]!.input.additionalModelResponseFieldPaths).toEqual(["/stop_details", "/delta/stop_details", "/input_transformations"]);
       expect(replayRows).toHaveLength(1);
       expect(replayRows[0]).toMatchObject({ userId, modelId: OPUS_55, lookupKey: "tool:tooluse_1", predecessorId: null });
 
@@ -645,6 +676,7 @@ describe("reasoning replay through the OpenAI-compatible handler", () => {
       // The retry is the request without anything replay added.
       expect(reasoningIn(sent[2]!.input)).toEqual([]);
       expect(sent[2]!.input.additionalModelRequestFields).toEqual({ thinking: { type: "adaptive", display: "summarized" }, output_config: { effort: "max" } });
+      expect(sent[2]!.input.additionalModelResponseFieldPaths).toEqual(["/stop_details", "/delta/stop_details"]);
       // Reasoning produced without the earlier blocks starts a new chain.
       expect(replayRows.find((row) => row.lookupKey === "tool:tooluse_2")?.predecessorId).toBeNull();
       expect(settlements).toHaveLength(2);
@@ -958,5 +990,420 @@ describe("lost upstream connections", () => {
     const lines = logs.error.filter((entry) => entry.includes("[Bedrock Proxy] Upstream unavailable: request=request-native"));
     expect(lines).toHaveLength(3);
     expect(lines[0]).toContain(`ECONNREFUSED ${ADDRESS}`);
+  });
+});
+
+describe("safety refusals", () => {
+  const OPUS_55 = "eu.anthropic.claude-opus-5-5";
+  const EXPLANATION = "This request was declined because it could enable cyber harm.";
+  const CYBER = { type: "refusal", category: "cyber", explanation: EXPLANATION };
+  const PROVIDER_TEXT = "The model provider's safety check stopped this response.";
+  const GUARDRAIL_TEXT = "An Amazon Bedrock guardrail stopped this response.";
+  const QUESTION = { role: "user", content: "How is the weather?" };
+  const PARTIAL: ContentBlock = { text: "Let me check." };
+  const THOUGHT: ContentBlock = { reasoningContent: { reasoningText: { text: "Secret plan.", signature: "sig-1" } } };
+  const TOOL_USE = { toolUse: { toolUseId: "tooluse_1", name: "weather", input: { city: "Oslo" } } } satisfies ContentBlock;
+  const TOOL_CALL = { id: "tooluse_1", type: "function", function: { name: "weather", arguments: "{\"city\":\"Oslo\"}" } };
+  const levels = ["error", "warn", "info", "log"] as const;
+  let logs: string[];
+  let spies: Array<{ mockRestore(): void }> = [];
+
+  beforeEach(() => {
+    modelRow = model({ modelId: OPUS_55 });
+    logs = [];
+    spies = levels.map((level) => spyOn(console, level).mockImplementation((...args: unknown[]) => { logs.push(args.map(String).join(" ")); }));
+  });
+  afterEach(() => { for (const spy of spies) spy.mockRestore(); });
+
+  /**
+   * What Converse and ConverseStream answer for the same response. Each returns the requested
+   * fields as Claude's own response has them: at the top, or in the `delta` of its last event.
+   */
+  function bedrockAnswers(content: ContentBlock[], stopReason: string, stopDetails?: unknown, outputTokens = 3): void {
+    const usage = { inputTokens: 12, outputTokens, totalTokens: 12 + outputTokens };
+    converseOutput = {
+      output: { message: { role: "assistant", content } }, stopReason, usage,
+      ...(stopDetails !== undefined && { additionalModelResponseFields: { stop_details: stopDetails } }),
+    };
+    streamEvents = [
+      { messageStart: { role: "assistant" } },
+      ...content.flatMap((block, contentBlockIndex): unknown[] => {
+        const delta = (value: unknown) => ({ contentBlockDelta: { contentBlockIndex, delta: value } });
+        const { toolUse, reasoningContent, text } = block;
+        const events = toolUse
+          ? [{ contentBlockStart: { contentBlockIndex, start: { toolUse: { toolUseId: toolUse.toolUseId, name: toolUse.name } } } }, delta({ toolUse: { input: JSON.stringify(toolUse.input) } })]
+          : reasoningContent
+            ? [delta({ reasoningContent: { text: reasoningContent.reasoningText!.text } }), delta({ reasoningContent: { signature: reasoningContent.reasoningText!.signature } })]
+            : [delta({ text })];
+        return [...events, { contentBlockStop: { contentBlockIndex } }];
+      }),
+      { messageStop: { stopReason, ...(stopDetails !== undefined && { additionalModelResponseFields: { delta: { stop_details: stopDetails } } }) } },
+      { metadata: { usage } },
+    ];
+  }
+
+  /** A stream's events, without the ID, time and model they share, and whether it ended with [DONE]. */
+  async function read(response: Response) {
+    expect(response.status).toBe(200);
+    const frames = (await response.text()).split("\n\n").filter((frame) => frame.startsWith("data: ")).map((frame) => frame.slice(6));
+    const events = frames.filter((frame) => frame !== "[DONE]").map((frame) => JSON.parse(frame) as { choices: unknown[]; usage?: Record<string, unknown> });
+    return { done: frames.at(-1) === "[DONE]", choices: events.flatMap((event) => event.choices), usages: events.flatMap((event) => event.usage ?? []) };
+  }
+
+  const chunk = (delta: Record<string, unknown>) => ({ index: 0, delta, finish_reason: null, logprobs: null });
+  const role = chunk({ role: "assistant", content: "" });
+  const partialChunk = chunk({ content: "Let me check." });
+  const toolChunks = [
+    chunk({ tool_calls: [{ index: 0, id: "tooluse_1", type: "function", function: { name: "weather", arguments: "" } }] }),
+    chunk({ tool_calls: [{ index: 0, function: { arguments: "{\"city\":\"Oslo\"}" } }] }),
+  ];
+
+  const cases: Array<{ name: string; answer: Parameters<typeof bedrockAnswers>; streamed: unknown[]; content: string | null; refusal: string; stop_details: unknown }> = [
+    { name: "before any output", answer: [[], "content_filtered", CYBER], streamed: [role], content: null, refusal: EXPLANATION, stop_details: CYBER },
+    { name: "after partial text", answer: [[PARTIAL], "content_filtered", CYBER], streamed: [role, partialChunk], content: "Let me check.", refusal: EXPLANATION, stop_details: CYBER },
+    { name: "after a complete tool call", answer: [[PARTIAL, TOOL_USE], "content_filtered", CYBER], streamed: [role, partialChunk, ...toolChunks],
+      content: "Let me check.", refusal: EXPLANATION, stop_details: CYBER },
+    { name: "with null details", answer: [[], "content_filtered", { type: "refusal", category: null, explanation: null }], streamed: [role],
+      content: null, refusal: PROVIDER_TEXT, stop_details: { type: "refusal", category: null, explanation: null } },
+    { name: "with a category but no explanation", answer: [[], "content_filtered", { type: "refusal", category: "frontier_llm", explanation: null }], streamed: [role],
+      content: null, refusal: PROVIDER_TEXT, stop_details: { type: "refusal", category: "frontier_llm", explanation: null } },
+    { name: "without details", answer: [[], "content_filtered"], streamed: [role],
+      content: null, refusal: PROVIDER_TEXT, stop_details: { type: "refusal", category: null, explanation: null } },
+    { name: "with Claude's own stop reason", answer: [[], "refusal", CYBER], streamed: [role], content: null, refusal: EXPLANATION, stop_details: CYBER },
+    { name: "by the customer's guardrail", answer: [[PARTIAL], "guardrail_intervened"], streamed: [role, partialChunk],
+      content: "Let me check.", refusal: GUARDRAIL_TEXT, stop_details: { type: "refusal", category: "guardrail", explanation: null } },
+  ];
+  for (const { name, answer, streamed, content, refusal, stop_details } of cases) {
+    test(`a buffered refusal ${name}`, async () => {
+      bedrockAnswers(...answer);
+      const body = await (await call({ model: OPUS_55, messages: [QUESTION] })).json();
+      expect(body.choices).toEqual([{ index: 0, message: { role: "assistant", content, refusal }, finish_reason: "content_filter", logprobs: null, stop_details }]);
+      expect(body.usage).toMatchObject({ prompt_tokens: 12, completion_tokens: 3, cost: 0.01, cost_details: { status: "settled" } });
+      expect(settlements).toHaveLength(1);
+    });
+
+    test(`a streamed refusal ${name}`, async () => {
+      bedrockAnswers(...answer);
+      const { choices, usages, done } = await read(await call({ model: OPUS_55, stream: true, messages: [QUESTION] }));
+      expect(choices).toEqual([
+        ...streamed,
+        chunk({ refusal }),
+        { index: 0, delta: {}, finish_reason: "content_filter", logprobs: null, stop_details },
+      ]);
+      // Reported and, with 3 output tokens, charged like any response, and then complete.
+      expect(usages).toHaveLength(2);
+      expect(usages[1]).toMatchObject({ prompt_tokens: 12, completion_tokens: 3, cost: 0.01, cost_details: { status: "settled" } });
+      expect(settlements).toHaveLength(1);
+      expect(settlements[0]).toMatchObject({ inputTokens: 12, outputTokens: 3 });
+      expect(done).toBe(true);
+
+      // transformStream builds the same stream.
+      const frames: string[] = [];
+      for await (const frame of transformStream((async function* () { yield* streamEvents as ConverseStreamOutput[]; })(), OPUS_55)) frames.push(frame);
+      expect(frames.slice(0, -1).flatMap((frame) => JSON.parse(frame.slice(6)).choices)).toEqual(choices);
+    });
+  }
+
+  for (const stream of [false, true]) {
+    test(`the reasoning of a refused response is neither stored nor sent back (stream=${stream})`, async () => {
+      const ask = async (messages: unknown[]) => {
+        const response = await call({ model: OPUS_55, stream, reasoning_effort: "high", messages });
+        expect(response.status).toBe(200);
+        return response.text();
+      };
+      bedrockAnswers([THOUGHT, PARTIAL, TOOL_USE], "content_filtered", CYBER);
+      const refused = await ask([QUESTION]);
+      expect(replayRows).toEqual([]);
+      // What streamed before the refusal stays; a buffered refusal holds the text only.
+      expect(refused.includes("Secret plan.")).toBe(stream);
+
+      // The same response without the refusal is stored, and its turn gets its reasoning back.
+      bedrockAnswers([THOUGHT, PARTIAL, TOOL_USE], "tool_use", null);
+      await ask([QUESTION]);
+      expect(replayRows.map((row) => row.lookupKey)).toEqual(["tool:tooluse_1"]);
+      const turn = [{ role: "assistant", content: "Let me check.", tool_calls: [TOOL_CALL] }, { role: "tool", tool_call_id: "tooluse_1", content: "Rain" }];
+      await ask([QUESTION, ...turn]);
+      expect(sent[2]!.input.messages![1]!.content).toEqual([THOUGHT, PARTIAL, TOOL_USE]);
+    });
+
+    test(`a refusal's log line names its category, never what was said (stream=${stream})`, async () => {
+      // `none` is Claude's null category. `missing` is a refusal without the details that the request asked for.
+      const answers: Array<[details: unknown, category: string]> = [
+        [CYBER, "cyber"], [{ ...CYBER, category: null }, "none"], [{ type: "refusal", explanation: EXPLANATION }, "missing"], [null, "missing"], [undefined, "missing"],
+      ];
+      for (const [details] of answers) {
+        bedrockAnswers([THOUGHT, PARTIAL], "content_filtered", details);
+        await (await call({ model: OPUS_55, stream, messages: [QUESTION] })).text();
+      }
+      // Other models aren't asked, so nothing is missing.
+      const NOVA = "us.amazon.nova-2-lite-v1:0";
+      modelRow = model({ modelId: NOVA });
+      await (await call({ model: NOVA, stream, messages: [QUESTION] })).text();
+      const lines = logs.filter((line) => line.includes("Stop reason:")).map((line) => line.replace(/request=\S+/, "request=…"));
+      expect(lines).toEqual([...answers.map(([, category]) => [OPUS_55, category]), [NOVA, "none"]].map(([modelId, category]) =>
+        `[OpenAI Proxy] Stop reason: request=… model=${modelId} stream=${stream} stop=content_filtered category=${category}`));
+      expect(logs.join("\n")).not.toMatch(/cyber harm|Secret plan|Let me check/);
+    });
+
+    test(`only Claude models are asked for stop_details (stream=${stream})`, async () => {
+      await (await call({ model: OPUS_55, stream, messages: [QUESTION] })).text();
+      modelRow = model({ modelId: "us.amazon.nova-2-lite-v1:0" });
+      await (await call({ model: "us.amazon.nova-2-lite-v1:0", stream, messages: [QUESTION] })).text();
+      expect(sent[0]!.input.additionalModelResponseFieldPaths).toEqual(["/stop_details", "/delta/stop_details"]);
+      expect(sent[1]!.input).not.toHaveProperty("additionalModelResponseFieldPaths");
+    });
+
+    test(`a refused turn that a client sends back is still valid input (stream=${stream})`, async () => {
+      const history = [
+        QUESTION, { role: "assistant", content: null, refusal: EXPLANATION },
+        QUESTION, { role: "assistant", content: "Let me check.", refusal: EXPLANATION },
+        QUESTION, { role: "assistant", content: [{ type: "refusal", refusal: EXPLANATION }] },
+        QUESTION,
+      ];
+      expect((await call({ model: OPUS_55, stream, messages: history })).status).toBe(200);
+      const question = { text: "How is the weather?" };
+      expect(sent[0]!.input.messages).toEqual([
+        { role: "user", content: [question, question] },
+        { role: "assistant", content: [PARTIAL] },
+        { role: "user", content: [question] },
+        { role: "assistant", content: [{ text: EXPLANATION }] },
+        { role: "user", content: [question] },
+      ]);
+    });
+  }
+
+  describe("cost what the provider bills", () => {
+    const NATIVE = ["converse", "converse-stream", "invoke", "invoke-stream"] as const;
+    const PATHS = ["chat completion", "streamed chat completion", ...NATIVE] as const;
+    type Path = typeof PATHS[number];
+    interface Refused { name: string; content?: ContentBlock[]; details?: unknown; outputTokens?: number; stopReason?: string }
+    const refusal = (category: string | null) => ({ type: "refusal", category, explanation: EXPLANATION });
+
+    /** Claude's own form of a Converse content block, as InvokeModel returns it. */
+    function claudeBlock({ text, toolUse, reasoningContent }: ContentBlock) {
+      if (toolUse) return { type: "tool_use", id: toolUse.toolUseId, name: toolUse.name, input: toolUse.input };
+      if (reasoningContent) return { type: "thinking", thinking: reasoningContent.reasoningText!.text, signature: reasoningContent.reasoningText!.signature };
+      return { type: "text", text };
+    }
+
+    /** The same response in Claude's own form: sets the events of its stream, whose blocks start empty, and returns the body. */
+    function claudeAnswers({ content = [], details, outputTokens = 0, stopReason = "refusal" }: Refused): Record<string, unknown> {
+      const blocks = content.map(claudeBlock);
+      const usage = { input_tokens: 12, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
+      const end = { stop_reason: stopReason, stop_sequence: null, ...(details !== undefined && { stop_details: details }) };
+      const message = { id: "msg_bdrk_1", type: "message", role: "assistant", model: "claude-opus-5-5" };
+      invokeEvents = [
+        // The first event counts tokens too, which the last one's count includes.
+        { type: "message_start", message: { ...message, content: [], stop_reason: null, stop_details: null, usage: { ...usage, output_tokens: 2 } } },
+        ...blocks.flatMap((block, index): unknown[] => [
+          { type: "content_block_start", index, content_block: { ...block, ...(block.type === "text" ? { text: "" } : block.type === "thinking" ? { thinking: "", signature: "" } : { input: {} }) } },
+          { type: "content_block_delta", index, delta: block.type === "text" ? { type: "text_delta", text: block.text }
+            : block.type === "thinking" ? { type: "thinking_delta", thinking: block.thinking } : { type: "input_json_delta", partial_json: JSON.stringify(block.input) } },
+          { type: "content_block_stop", index },
+        ]),
+        { type: "message_delta", delta: end, usage: { output_tokens: outputTokens } },
+        { type: "message_stop", "amazon-bedrock-invocationMetrics": { inputTokenCount: 12, outputTokenCount: outputTokens } },
+      ];
+      return { ...message, content: blocks, ...end, usage: { ...usage, output_tokens: outputTokens } };
+    }
+
+    /** Send a request that gets this response, and return the answer with what the ledger recorded. */
+    async function refuse(path: Path, refused: Refused, auth: "api_key" | "session" = "api_key") {
+      const { content = [], details, outputTokens = 0, stopReason } = refused;
+      const body = claudeAnswers(refused);
+      bedrockAnswers(content, stopReason ?? "content_filtered", details, outputTokens);
+      if (path === "invoke") converseOutput = { body: new TextEncoder().encode(JSON.stringify(body)) };
+      settlements = [];
+      const modelId = modelRow!.modelId;
+      const native = NATIVE.find((endpoint) => endpoint === path);
+      const response = await (native
+        ? handleBedrockProxy(new Request(`https://gateway.test/api/gateway/bedrock/${native}`, {
+          method: "POST", body: JSON.stringify({ modelId, ...(native.startsWith("invoke") ? { body: { messages: [QUESTION], max_tokens: 50 } } : { messages: [{ role: "user", content: [{ text: "Hi" }] }] }) }),
+        }), native)
+        : handleOpenAIProxy(new Request("https://gateway.test/v1/chat/completions", {
+          method: "POST", body: JSON.stringify({ model: modelId, stream: path === "streamed chat completion", messages: [QUESTION] }),
+        }), auth));
+      expect(response.status).toBe(200);
+      const text = await response.text();
+      expect(settlements).toHaveLength(1);
+      return { text, settlement: settlements[0]! };
+    }
+
+    const FREE: Array<Refused & { note: string }> = [
+      ...["cyber", "cryptanalysis", "general_harms"].map((category) => ({ name: category, details: refusal(category), note: `Not charged: refused before any output (${category}).` })),
+      { name: "no named category", details: refusal(null), note: "Not charged: refused before any output." },
+      { name: "one output token without any content", details: CYBER, outputTokens: 1, note: "Not charged: refused before any output (cyber)." },
+      { name: "an empty text", details: CYBER, content: [{ text: "" }], note: "Not charged: refused before any output (cyber)." },
+    ];
+    const CHARGED: Refused[] = [
+      ...["bio", "frontier_llm", "reasoning_extraction"].map((category) => ({ name: category, details: refusal(category) })),
+      { name: "a category the gateway doesn't know", details: refusal("weather") },
+      { name: "a blank category", details: refusal("") },
+      { name: "details without a category", details: { type: "refusal", explanation: EXPLANATION } },
+      { name: "null details", details: null },
+      { name: "no details", details: undefined },
+      // Content is output whatever the count says, and so is more than one token without content.
+      { name: "a text before it", details: CYBER, content: [PARTIAL] },
+      { name: "a tool call before it", details: CYBER, content: [TOOL_USE] },
+      { name: "thinking before it", details: CYBER, content: [THOUGHT] },
+      { name: "two output tokens without any content", details: CYBER, outputTokens: 2 },
+      { name: "a text and its tokens", details: refusal(null), content: [PARTIAL], outputTokens: 7 },
+    ];
+    const NOTHING = { amount: 0, inputCost: 0, outputCost: 0, cacheReadCost: 0, cacheWrite5mCost: 0, cacheWrite1hCost: 0 };
+    const DESCRIPTIONS: Record<Path, string> = {
+      "chat completion": `Chat completion using ${OPUS_55}`, "streamed chat completion": `Streaming chat completion using ${OPUS_55}`,
+      converse: `Bedrock converse call to ${OPUS_55}`, "converse-stream": `Bedrock converse-stream call to ${OPUS_55}`,
+      invoke: `Bedrock invoke call to ${OPUS_55}`, "invoke-stream": `Bedrock invoke-stream call to ${OPUS_55}`,
+    };
+
+    for (const path of PATHS) {
+      test(`${path}: nothing for a refusal before any output that isn't billed`, async () => {
+        for (const { note, ...refused } of FREE) {
+          const { settlement } = await refuse(path, refused);
+          // The tokens stay as reported, and the usage history says why they cost nothing.
+          expect(settlement, refused.name).toMatchObject({ ...NOTHING, inputTokens: 12, outputTokens: refused.outputTokens ?? 0, description: `${note} ${DESCRIPTIONS[path]}` });
+        }
+      });
+
+      test(`${path}: the reported tokens for every other refusal`, async () => {
+        for (const refused of CHARGED) {
+          const { settlement } = await refuse(path, refused);
+          expect(settlement, refused.name).toMatchObject({ amount: 0.01, inputTokens: 12, outputTokens: refused.outputTokens ?? 0, description: DESCRIPTIONS[path] });
+        }
+      });
+
+      test(`${path}: the reported tokens for another provider's filter and for a guardrail`, async () => {
+        const refused = { name: "guardrail", details: CYBER, stopReason: "guardrail_intervened" };
+        expect((await refuse(path, refused)).settlement.amount).toBe(0.01);
+        const free = { name: "cyber", details: CYBER };
+        modelRow = model({ modelId: "us.amazon.nova-2-lite-v1:0" });
+        expect((await refuse(path, free)).settlement.amount).toBe(0.01);
+        // An ID that hides the model is Claude when it is configured as Claude.
+        const profile = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a1b2c3d4e5f6";
+        modelRow = model({ modelId: profile });
+        expect((await refuse(path, free)).settlement.amount).toBe(0.01);
+        modelRow = model({ modelId: profile, reasoningMode: "anthropic_adaptive" });
+        expect((await refuse(path, free)).settlement.amount).toBe(0);
+      });
+    }
+
+    for (const path of ["chat completion", "streamed chat completion"] as const) {
+      test(`${path}: a free refusal reports its tokens and a settled cost of 0`, async () => {
+        for (const auth of ["api_key", "session"] as const) {
+          const { text } = await refuse(path, { name: "cyber", details: CYBER, outputTokens: 1 }, auth);
+          const body = path === "chat completion" ? JSON.parse(text)
+            : text.split("\n\n").filter((frame) => frame.startsWith("data: {")).map((frame) => JSON.parse(frame.slice(6))).filter((event) => event.usage).at(-1);
+          expect(body.usage).toEqual({
+            prompt_tokens: 12, completion_tokens: 1, total_tokens: 13, cost: 0,
+            cost_details: { currency: "USD", status: "settled", calculated_cost: 0, input_cost: 0, output_cost: 0, cache_read_cost: 0, cache_write_5m_cost: 0, cache_write_1h_cost: 0, partially_charged: false },
+          });
+          expect(body.credit_usage).toEqual(auth === "session" ? { actual_cost: 0, credits_charged: 0, balance_after: 100, partially_charged: false } : undefined);
+        }
+      });
+    }
+
+    test("native requests and responses pass through as they are", async () => {
+      const refused = { name: "cyber", details: CYBER, outputTokens: 1 };
+      const answers: string[] = [];
+      for (const path of NATIVE) answers.push((await refuse(path, refused)).text);
+      const claude = claudeAnswers(refused);
+      bedrockAnswers([], "content_filtered", CYBER, 1);
+      expect(answers).toEqual([JSON.stringify(converseOutput), streamEvents.map((event) => `${JSON.stringify(event)}\n`).join(""), JSON.stringify(claude), invokeEvents.map((event) => JSON.stringify(event)).join("")]);
+      // The gateway doesn't ask for the details of a native request that didn't.
+      expect(sent).toHaveLength(4);
+      for (const { input } of sent) expect(input).not.toHaveProperty("additionalModelResponseFieldPaths");
+    });
+
+    test("a streamed InvokeModel response is charged for the counts it ends with", async () => {
+      // The first event's 2 tokens are part of the 90, and a reported 0 is a count, not a gap to estimate.
+      for (const outputTokens of [90, 0]) {
+        const answered = { name: "answer", content: [PARTIAL], stopReason: "end_turn", details: null, outputTokens };
+        expect((await refuse("invoke-stream", answered)).settlement).toMatchObject({ amount: 0.01, inputTokens: 12, outputTokens });
+      }
+      // Without any usage, both counts are estimated from the sizes, and such a refusal is charged.
+      claudeAnswers({ name: "cyber", details: CYBER });
+      invokeEvents = invokeEvents.map((event) => JSON.parse(JSON.stringify(event, (key, value) => key === "usage" ? undefined : value)));
+      settlements = [];
+      await (await handleBedrockProxy(new Request("https://gateway.test/api/gateway/bedrock/invoke-stream", {
+        method: "POST", body: JSON.stringify({ modelId: OPUS_55, body: { messages: [QUESTION], max_tokens: 50 } }),
+      }), "invoke-stream")).text();
+      expect(settlements[0]!.amount).toBe(0.01);
+      expect(settlements[0]!.inputTokens).toBeGreaterThan(12);
+      expect(settlements[0]!.outputTokens).toBeGreaterThan(100);
+    });
+  });
+
+  describe("by Gemini on Vertex AI", () => {
+    const NEON = "google/gemini-4-neon";
+    const vertexUsage = { prompt_tokens: 14, completion_tokens: 0, total_tokens: 14 };
+    const signed = { google: { thought_signature: "signature" } };
+    const call1 = { index: 0, id: "call_1", type: "function", function: { name: "weather", arguments: "{}" }, extra_content: signed };
+    beforeEach(() => { modelRow = model({ modelId: NEON, provider: "vertex" }); });
+    const stopDetails = (category: string | null) => ({ type: "refusal", category, explanation: null });
+
+    for (const [finish_reason, category] of [["content_filter: PROHIBITED_CONTENT", "prohibited_content"], ["content_filter", null]] as const) {
+      test(`a buffered refusal (${finish_reason})`, async () => {
+        // A blocked prompt has no message at all; a blocked answer can have text and a tool call.
+        vertexAnswer = { choices: [{ finish_reason, index: 0 }], usage: vertexUsage };
+        const blocked = await (await call({ model: NEON, messages: [QUESTION] })).json();
+        vertexAnswer = { choices: [{ finish_reason, index: 0, message: { role: "assistant", content: "Let me check.", tool_calls: [call1], extra_content: signed } }], usage: vertexUsage };
+        const partial = await (await call({ model: NEON, messages: [QUESTION] })).json();
+        for (const [body, content] of [[blocked, null], [partial, "Let me check."]] as const) {
+          expect(body.choices).toEqual([{
+            index: 0, message: { role: "assistant", content, refusal: PROVIDER_TEXT }, finish_reason: "content_filter", logprobs: null, stop_details: stopDetails(category),
+          }]);
+          expect(body.usage).toMatchObject({ prompt_tokens: 14, cost: 0.01, cost_details: { status: "settled" } });
+        }
+        expect(savedSignatures).toEqual([]);
+        expect(logs.filter((line) => line.includes("Stop reason:"))).toHaveLength(2);
+        expect(logs.find((line) => line.includes("Stop reason:"))).toEndWith(` model=${NEON} stream=false stop=content_filter category=${category ?? "none"}`);
+      });
+
+      test(`a streamed refusal (${finish_reason})`, async () => {
+        const ending = [chunk({ refusal: PROVIDER_TEXT }), { index: 0, delta: {}, finish_reason: "content_filter", logprobs: null, stop_details: stopDetails(category) }];
+        vertexAnswer = [{ choices: [{ finish_reason, index: 0 }], usage: vertexUsage }];
+        const blocked = await read(await call({ model: NEON, stream: true, messages: [QUESTION] }));
+        expect(blocked.choices).toEqual([role, ...ending]);
+
+        const text = { role: "assistant", content: "Let me check." };
+        const toolCall = { role: "assistant", tool_calls: [call1] };
+        vertexAnswer = [
+          { choices: [{ delta: text, index: 0 }] },
+          { choices: [{ delta: toolCall, index: 0 }] },
+          { choices: [{ delta: { role: "assistant", content: "" }, finish_reason, index: 0 }], usage: vertexUsage },
+        ];
+        const partial = await read(await call({ model: NEON, stream: true, messages: [QUESTION] }));
+        expect(partial.choices).toEqual([chunk(text), chunk(toolCall), ...ending]);
+        for (const { usages, done } of [blocked, partial]) {
+          expect(usages).toEqual([expect.objectContaining({ prompt_tokens: 14, cost: 0.01 })]);
+          expect(done).toBe(true);
+        }
+        expect(settlements).toHaveLength(2);
+        expect(savedSignatures).toEqual([]);
+        expect(logs.find((line) => line.includes("Stop reason:"))).toEndWith(` model=${NEON} stream=true stop=content_filter category=${category ?? "none"}`);
+      });
+    }
+
+    test("answers keep their shape and their signatures", async () => {
+      const message = { role: "assistant", content: "Rain.", extra_content: signed };
+      vertexAnswer = { choices: [{ finish_reason: "stop", index: 0, message }], usage: vertexUsage };
+      const body = await (await call({ model: NEON, messages: [QUESTION] })).json();
+      expect(body.choices).toEqual([{ index: 0, message, finish_reason: "stop", logprobs: null }]);
+      vertexAnswer = [{ choices: [{ delta: message, finish_reason: "stop", index: 0 }], usage: vertexUsage }];
+      const { choices } = await read(await call({ model: NEON, stream: true, messages: [QUESTION] }));
+      expect(choices).toEqual([{ index: 0, delta: message, finish_reason: "stop", logprobs: null }]);
+      expect(savedSignatures.map(([, signature]) => signature)).toEqual(["signature", "signature"]);
+      expect(logs.some((line) => line.includes("Stop reason:"))).toBe(false);
+    });
+
+    test("a refused turn that a client sends back is still valid input", async () => {
+      vertexAnswer = { choices: [{ finish_reason: "stop", index: 0, message: { role: "assistant", content: "Rain." } }], usage: vertexUsage };
+      const refused = { role: "assistant", content: null, refusal: PROVIDER_TEXT };
+      const part = { role: "assistant", content: [{ type: "refusal", refusal: PROVIDER_TEXT }] };
+      expect((await call({ model: NEON, messages: [QUESTION, refused, QUESTION, part, QUESTION] })).status).toBe(200);
+      expect(vertexRequests[0]!.messages).toEqual([
+        QUESTION, { role: "assistant", content: null }, QUESTION, { role: "assistant", content: PROVIDER_TEXT }, QUESTION,
+      ]);
+    });
   });
 });

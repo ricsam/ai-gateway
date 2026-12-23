@@ -65,6 +65,50 @@ The text and tool-call fragments before it are only part of an answer. OpenAI's 
 
 A request that cannot reach the upstream at all (a refused, reset or timed-out connection) gets HTTP `503` with code `service_unavailable` and a message that names no upstream address, so retry it with backoff. The gateway logs the details under the request ID.
 
+## Refusals
+
+A model provider's safety check can refuse a request before any output, partway through an answer, or after a complete tool call. The response is still HTTP `200`. It finishes with `content_filter`, says why in OpenAI's `refusal` field, and adds the provider's details in `stop_details`, a gateway extension:
+
+```json
+{
+  "index": 0,
+  "message": {
+    "role": "assistant",
+    "content": null,
+    "refusal": "This request was declined because it could enable cyber harm."
+  },
+  "finish_reason": "content_filter",
+  "logprobs": null,
+  "stop_details": {
+    "type": "refusal",
+    "category": "cyber",
+    "explanation": "This request was declined because it could enable cyber harm."
+  }
+}
+```
+
+`content` holds the text before the refusal, or `null`. A stream keeps what it already sent and then ends with two choice chunks, the refusal's text and the finish reason with its details, before usage and `[DONE]`:
+
+```text
+data: {...,"choices":[{"index":0,"delta":{"refusal":"This request was declined because it could enable cyber harm."},"finish_reason":null,"logprobs":null}]}
+
+data: {...,"choices":[{"index":0,"delta":{},"finish_reason":"content_filter","logprobs":null,"stop_details":{"type":"refusal","category":"cyber","explanation":"This request was declined because it could enable cyber harm."}}]}
+```
+
+`refusal` is never empty, so you can show it as it is: it's the provider's explanation, or a sentence from the gateway when there is none. `stop_details` depends on who refused:
+
+| Refused by | `category` | `explanation` |
+| --- | --- | --- |
+| Claude's safety classifiers, on Bedrock | [Anthropic's category](https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/reference/categories), such as `cyber` or `bio`, or `null` | Anthropic's text, or `null` |
+| Your own Amazon Bedrock guardrail | `guardrail` | `null` |
+| Google's filters, for Gemini on Vertex AI | Gemini's reason in lower case, such as `prohibited_content`, or `null` | `null`, unless Google sends a refusal text |
+
+- Check `finish_reason` to detect a refusal. Both details can be `null`, and providers add categories.
+- Treat the text before a refusal as incomplete, and never run a tool call from a refused response. A non-streaming response leaves out tool calls and reasoning; a stream may have sent them before the refusal.
+- Leave the refused turn out of later requests. With it in the conversation, the model usually refuses again. The gateway doesn't store a refused response's reasoning.
+- A guardrail's refusal has the guardrail's own message in `content`. A guardrail that only masks values, such as names replaced with `{NAME}`, ends its answer with the same stop reason on Bedrock, so that answer is marked as a refusal too, with the masked text in `content`.
+- A refused response is charged for the tokens the provider reports, like any other. The exception is a refusal by Claude before any output in category `cyber`, `cryptanalysis`, `general_harms` or `null`: Anthropic doesn't bill it, so it costs nothing. See [Refusals that cost nothing](/docs/credits#refusals-that-cost-nothing).
+
 ## Token usage and context
 
 Both streamed and non-streamed responses report per-request OpenAI-compatible `usage`:

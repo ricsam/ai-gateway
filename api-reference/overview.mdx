@@ -50,6 +50,7 @@ Inference endpoints accept `X-Request-ID`. Use a stable value for a retried logi
 
 - Non-streaming Chat Completions return OpenAI-compatible JSON.
 - Streaming Chat Completions return server-sent events and terminate with `data: [DONE]`, or with an `error` event when the upstream breaks off the response before the model finished it (see [When the upstream breaks off a stream](/docs/chat-completions#when-the-upstream-breaks-off-a-stream)).
+- A Chat Completion that the model provider's safety check refuses has `finish_reason: "content_filter"`, OpenAI's `refusal` text in its message or stream, and the category and explanation in `stop_details`, a gateway extension (see [Refusals](/docs/chat-completions#refusals)). Native endpoints keep Bedrock's own shape. Some of Claude's refusals [cost nothing](/docs/credits#refusals-that-cost-nothing); on native Converse and ConverseStream, only if the request asks for the category.
 - Native `converse-stream` returns newline-delimited JSON.
 - Native `invoke-stream` passes provider binary event bytes through as `application/octet-stream`.
 - `/v1/usage` and `/user/daily/activity` return `Cache-Control: no-store` and are always scoped to the owner of the presented inference key.

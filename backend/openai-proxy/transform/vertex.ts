@@ -16,10 +16,16 @@
  * `extra_content.google.thought`, otherwise in `<think>` tags before the
  * answer. The gateway returns them as `reasoning_content`, like Claude's
  * reasoning on Bedrock, and keeps them out of the answer and its signature.
+ *
+ * A blocked answer finishes with `content_filter`, often with Gemini's reason
+ * after it (`content_filter: PROHIBITED_CONTENT`) and without a message or
+ * delta. It becomes a refusal, as for Claude (see refusal.ts).
  */
 import { createHash } from "node:crypto";
 import { decodeImageDataUrl, imageUrlKind, ImageInputError, type ResolvedImage } from "../images";
+import { finishChoices, googleRefusal, type Refusal } from "./refusal";
 import type { OpenAIContentPart, OpenAIExtraContent, OpenAIMessage, OpenAIUsage, OpenAIChatCompletionRequest } from "./types";
+import type { FinishReason } from "./utils";
 
 /** What Gemini accepts in place of a signature it requires but the gateway no longer has (see buildVertexRequest). */
 export const SKIP_SIGNATURE = "skip_thought_signature_validator";
@@ -211,11 +217,12 @@ export function vertexUsage(raw: VertexUsage | undefined, cacheReadPriced: boole
   return { usage, billed: { inputTokens: prompt - cacheReadTokens, outputTokens: output, cacheReadTokens } };
 }
 
-const FINISH_REASONS = new Set(["stop", "length", "tool_calls", "content_filter"]);
+const FINISH_REASONS = new Set(["stop", "length", "tool_calls"]);
 
-export function finishReason(value: unknown): "stop" | "length" | "tool_calls" | "content_filter" | null {
+export function finishReason(value: unknown): FinishReason | null {
   if (value === null || value === undefined) return null;
-  return typeof value === "string" && FINISH_REASONS.has(value) ? value as "stop" | "length" | "tool_calls" | "content_filter" : "stop";
+  if (googleRefusal(value)) return "content_filter";
+  return typeof value === "string" && FINISH_REASONS.has(value) ? value as FinishReason : "stop";
 }
 
 /** Whether Vertex marked a message or delta as holding thought summaries (`extra_content.google.thought`). */
@@ -251,7 +258,7 @@ export function splitThoughts(content: string): { reasoning: string; answer: str
  * summaries in `reasoning_content` and the answer in `content`, with the
  * signatures, so clients may send them back.
  */
-export function responseMessage(message: unknown): Json {
+export function responseMessage(message: unknown): Json & { content: string | null } {
   const value = isObject(message) ? message : {};
   let content = typeof value.content === "string" ? value.content : null;
   let reasoning = typeof value.reasoning_content === "string" ? value.reasoning_content : "";
@@ -267,6 +274,7 @@ export function responseMessage(message: unknown): Json {
   return {
     role: "assistant",
     content,
+    ...(typeof value.refusal === "string" && value.refusal && { refusal: value.refusal }),
     ...(reasoning && { reasoning_content: reasoning }),
     ...(Array.isArray(value.tool_calls) && value.tool_calls.length > 0 && { tool_calls: value.tool_calls }),
     ...(extra && { extra_content: extra }),
@@ -284,6 +292,42 @@ export function responseDelta(delta: unknown): Json {
     ...(typeof content === "string" && content && { reasoning_content: content }),
     ...(kept && { extra_content: kept }),
   };
+}
+
+/**
+ * Turns the choice of each event of a Vertex stream into the choices the
+ * client gets, each for a chunk of its own. The gateway asks for one answer,
+ * so an event has one choice.
+ */
+export class StreamingChoices {
+  /** The refusal the answer ended with. Only usage follows it, and its turn must not be sent back. */
+  refusal: Refusal | null = null;
+  private started = false;
+  /** A refusal text that Google sends itself, held back so that the client gets it once, when the answer finishes. */
+  private refusalText = "";
+
+  convert(choice: Json): object[] {
+    if (this.refusal) return [];
+    const first = !this.started;
+    this.started = true;
+    const { refusal: text, ...delta } = responseDelta(choice.delta);
+    if (typeof text === "string") this.refusalText += text;
+    this.refusal = googleRefusal(choice.finish_reason, this.refusalText);
+    if (!this.refusal) {
+      const finish = finishReason(choice.finish_reason);
+      return [{ index: 0, delta: finish && this.refusalText ? { ...delta, refusal: this.refusalText } : delta, finish_reason: finish, logprobs: null }];
+    }
+    // The refusal's own event can bring more text. A tool call in it is left out, since the client must not run it.
+    const last = {
+      ...(first && { role: "assistant", content: "" }),
+      ...(delta.content ? { content: delta.content } : {}),
+      ...(delta.reasoning_content ? { reasoning_content: delta.reasoning_content } : {}),
+    };
+    return [
+      ...(Object.keys(last).length > 0 ? [{ index: 0, delta: last, finish_reason: null, logprobs: null }] : []),
+      ...finishChoices("content_filter", this.refusal),
+    ];
+  }
 }
 
 /** Signatures of a response message, as the client gets it (see responseMessage), by lookup key. */

@@ -383,14 +383,27 @@
                   "properties": {
                     "role": { "const": "assistant" },
                     "content": { "type": ["string", "null"] },
+                    "refusal": { "type": "string", "description": "Only when a safety check refused the response: why, as a text to show. Never empty. `content` then holds the text before the refusal, and tool calls are left out." },
                     "reasoning_content": { "type": "string", "description": "Non-standard: summarized model reasoning when the model returns readable reasoning" },
                     "tool_calls": { "type": "array", "items": { "type": "object", "additionalProperties": true } }
                   }
-                }
+                },
+                "finish_reason": { "type": "string", "enum": ["stop", "length", "tool_calls", "content_filter"], "description": "`content_filter` when a safety check refused the response" },
+                "stop_details": { "$ref": "#/components/schemas/StopDetails" }
               }
             }
           },
           "usage": { "$ref": "#/components/schemas/Usage" }
+        }
+      },
+      "StopDetails": {
+        "type": "object",
+        "description": "Non-standard: what the provider said about a refusal; only on a refused response. A stream sends it with the chunk whose finish_reason is `content_filter`, after a chunk with the text in `delta.refusal`.",
+        "required": ["type", "category", "explanation"],
+        "properties": {
+          "type": { "const": "refusal" },
+          "category": { "type": ["string", "null"], "description": "The provider's policy area, such as `cyber` for Claude or `prohibited_content` for Gemini, or `guardrail` for your own Bedrock guardrail" },
+          "explanation": { "type": ["string", "null"] }
         }
       },
       "ModelList": {

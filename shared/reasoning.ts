@@ -73,9 +73,12 @@ export function isReasoningMode(value: unknown): value is ReasoningMode {
   return typeof value === "string" && (REASONING_MODES as readonly string[]).includes(value);
 }
 
-interface ClaudeModel { family: string; major: number | null; minor: number }
+/** A Claude model's family and version; previews have no version. */
+export interface ClaudeModel { family: string; major: number | null; minor: number }
 
-function parseClaudeModel(id: string): ClaudeModel | null {
+/** The Claude model that a Bedrock model, inference profile or ARN names, or null when the ID names none. */
+export function parseClaudeModel(modelId: string): ClaudeModel | null {
+  const id = modelId.trim().toLowerCase();
   // Current naming: claude-<family>-<major>[-<minor>], e.g. claude-opus-4-7,
   // claude-sonnet-4-5-20250929-v1:0 or claude-opus-4-20250514-v1:0 (no minor).
   const current = id.match(/(?:^|[./:])(?:anthropic\.)?claude-(opus|sonnet|haiku|fable|mythos)-(\d+)(?:-(\d{1,2})(?!\d))?/);

@@ -129,23 +129,13 @@ export function extractInvokeCacheUsage(response: AnthropicResponse | undefined)
 }
 
 /**
- * Anthropic streaming message_delta event for final usage
+ * What a stream's events report of its usage: message_start has the initial
+ * usage in its message, message_delta the final output count.
  */
-interface AnthropicMessageDelta {
-  type: "message_delta";
-  usage?: {
-    output_tokens?: number;
-  };
-}
-
-/**
- * Anthropic streaming message_start event with initial usage
- */
-interface AnthropicMessageStart {
-  type: "message_start";
-  message?: {
-    usage?: AnthropicUsage;
-  };
+export interface AnthropicStreamEvent {
+  type?: string;
+  message?: { usage?: AnthropicUsage };
+  usage?: { output_tokens?: number };
 }
 
 /**
@@ -166,38 +156,29 @@ export function extractInvokeCacheUsageFromBytes(body: Uint8Array | string): Cac
  * 
  * In streaming mode, usage info comes in the message_start event.
  * Cache usage is typically included in the initial message metadata.
+ * Output counts are cumulative: a later event's replaces the earlier one's.
  */
 export function extractInvokeStreamingCacheUsage(
-  eventText: string
+  event: AnthropicStreamEvent
 ): { cacheUsage: CacheUsage; inputTokens: number; outputTokens: number } | null {
-  try {
-    const event = JSON.parse(eventText);
-    
-    // message_start contains initial usage including cache info
-    if (event.type === "message_start" && event.message?.usage) {
-      const usage = event.message.usage as AnthropicUsage;
-      return {
-        cacheUsage: {
-          cacheReadTokens: usage.cache_read_input_tokens ?? 0,
-          cacheWrite5mTokens: usage.cache_creation_input_tokens ?? 0,
-          cacheWrite1hTokens: 0,
-        },
-        inputTokens: usage.input_tokens ?? 0,
-        outputTokens: usage.output_tokens ?? 0,
-      };
-    }
-    
-    // message_delta contains final output token count
-    if (event.type === "message_delta" && event.usage) {
-      return {
-        cacheUsage: emptyCacheUsage(),
-        inputTokens: 0,
-        outputTokens: event.usage.output_tokens ?? 0,
-      };
-    }
-    
-    return null;
-  } catch {
-    return null;
+  // message_start contains initial usage including cache info
+  if (event.type === "message_start" && event.message?.usage) {
+    const usage = event.message.usage;
+    return {
+      cacheUsage: extractInvokeCacheUsage({ usage }),
+      inputTokens: usage.input_tokens ?? 0,
+      outputTokens: usage.output_tokens ?? 0,
+    };
   }
+  
+  // message_delta contains final output token count
+  if (event.type === "message_delta" && event.usage) {
+    return {
+      cacheUsage: emptyCacheUsage(),
+      inputTokens: 0,
+      outputTokens: event.usage.output_tokens ?? 0,
+    };
+  }
+  
+  return null;
 }

@@ -202,9 +202,22 @@ export interface OpenAICreditUsage {
 export interface OpenAIResponseMessage {
   role: "assistant";
   content: string | null;
+  /** Why the provider refused, to show the user; only on a refused response, and never empty. */
+  refusal?: string;
   /** Non-standard extension carrying summarized model reasoning when the model returns it. */
   reasoning_content?: string;
   tool_calls?: OpenAIToolCall[];
+}
+
+/**
+ * What the provider said about a refusal. A non-standard extension, since OpenAI has no field for
+ * the category; its name and shape are Anthropic's.
+ */
+export interface OpenAIStopDetails {
+  type: "refusal";
+  /** The provider's policy area, such as `cyber`, or `guardrail` for the customer's own Bedrock guardrail. */
+  category: string | null;
+  explanation: string | null;
 }
 
 export interface OpenAIChoice {
@@ -212,6 +225,8 @@ export interface OpenAIChoice {
   message: OpenAIResponseMessage;
   finish_reason: "stop" | "length" | "tool_calls" | "content_filter" | null;
   logprobs: null;
+  /** Only on a refused response. */
+  stop_details?: OpenAIStopDetails;
 }
 
 export interface OpenAIChatCompletionResponse {
@@ -233,6 +248,8 @@ export interface OpenAIChatCompletionResponse {
 export interface OpenAIDeltaMessage {
   role?: "assistant";
   content?: string | null;
+  /** Why the provider refused; sent once, before the chunk that finishes a refused response. */
+  refusal?: string;
   /** Non-standard compatibility extension used by the built-in model playground. */
   reasoning_content?: string;
   tool_calls?: OpenAIToolCallDelta[];
@@ -243,6 +260,8 @@ export interface OpenAIChunkChoice {
   delta: OpenAIDeltaMessage;
   finish_reason: "stop" | "length" | "tool_calls" | "content_filter" | null;
   logprobs: null;
+  /** Only on the chunk that finishes a refused response. */
+  stop_details?: OpenAIStopDetails;
 }
 
 export interface OpenAIChatCompletionChunk {

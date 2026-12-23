@@ -4,6 +4,7 @@
 import type { ConverseStreamOutput } from "@aws-sdk/client-bedrock-runtime";
 import type { OpenAIChatCompletionChunk } from "./types";
 import { generateChatCompletionId, unixTimestamp, mapStopReason } from "./utils";
+import { bedrockRefusal, finishChoices } from "./refusal";
 import { transformUsage } from "./usage";
 
 /**
@@ -160,23 +161,17 @@ export async function* transformStream(
     
     // Handle messageStop event
     if (event.messageStop) {
-      const finishReason = mapStopReason(event.messageStop.stopReason);
-      
-      const chunk: OpenAIChatCompletionChunk = {
-        id,
-        object: "chat.completion.chunk",
-        created,
-        model,
-        choices: [
-          {
-            index: 0,
-            delta: {},
-            finish_reason: finishReason,
-            logprobs: null,
-          },
-        ],
-      };
-      yield formatSSE(chunk);
+      const { stopReason, additionalModelResponseFields } = event.messageStop;
+      for (const choice of finishChoices(mapStopReason(stopReason), bedrockRefusal(stopReason, additionalModelResponseFields))) {
+        const chunk: OpenAIChatCompletionChunk = {
+          id,
+          object: "chat.completion.chunk",
+          created,
+          model,
+          choices: [choice],
+        };
+        yield formatSSE(chunk);
+      }
     }
     
     // Handle metadata event (contains usage info)

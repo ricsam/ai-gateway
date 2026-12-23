@@ -26,7 +26,7 @@ type Summary = Totals & {
   byUser: Array<Totals & { userId: string; username: string }>;
 };
 type LedgerEvent = {
-  id: string; userId: string; type: string; creditsAdded: number; creditsConsumed: number;
+  id: string; userId: string; type: string; description: string | null; creditsAdded: number; creditsConsumed: number;
 };
 type Fixture = {
   type: string; userId: string; source: string; model: string | null;
@@ -88,6 +88,7 @@ try {
   assert.equal(resetLedger.pagination.total, 1);
   const resetEvent = resetLedger.data[0]!;
   assert.equal(resetEvent.type, "admin_adjustment");
+  assert.equal(resetEvent.description, "Administrator adjusted balance");
   assert.equal(resetEvent.userId, "alice");
   assert.equal(resetEvent.creditsConsumed, 150);
   assert.equal(resetEvent.creditsAdded, 0);

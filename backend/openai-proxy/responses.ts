@@ -3,6 +3,7 @@
  * OpenAI-compatible endpoint.
  */
 import { describeError } from "../upstream-errors";
+import { loggedCategory, type Refusal, type ModelIdentity } from "./transform/refusal";
 import type { OpenAICreditUsage, OpenAIError, OpenAIErrorType } from "./transform/types";
 
 /**
@@ -45,6 +46,18 @@ export function logUpstreamError(mapped: MappedUpstreamError, error: unknown, re
   } else {
     (mapped.status >= 500 ? console.error : console.warn)(`[OpenAI Proxy] Upstream error: ${context} error=${describeError(error)}`);
   }
+}
+
+/**
+ * Warn when a response ended for a reason other than finishing its turn or
+ * calling a tool, such as a content filter, guardrail or output limit. For a
+ * refusal, the line names the category; the provider's explanation stays out of
+ * the log, like the conversation itself.
+ */
+export function logAbnormalStopReason(reason: string | undefined, model: ModelIdentity, requestId: string, streaming: boolean, refusal: Refusal | null): void {
+  if (!reason || reason === "end_turn" || reason === "tool_use" || reason === "stop_sequence") return;
+  const category = refusal ? ` category=${loggedCategory(refusal, model)}` : "";
+  console.warn(`[OpenAI Proxy] Stop reason: request=${requestId} model=${model.modelId} stream=${streaming} stop=${reason}${category}`);
 }
 
 export function playgroundCreditUsage(settlement: {
