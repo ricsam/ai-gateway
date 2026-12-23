@@ -15,7 +15,7 @@ helm search repo ai-gateway/ai-gateway
 The chart pins the public multi-platform image containing this release's application changes:
 
 ```text
-ghcr.io/ricsam/ai-gateway:sha-490d787548fa240ebe55052fd976b8df5be9c1c2
+ghcr.io/ricsam/ai-gateway:sha-d14db8a32f2b2ea4d423a3cfeedc77676a5dc354
 ```
 
 Every image publish creates an immutable `sha-<full-commit-sha>` tag. Git tags pushed directly to GitHub are published with the same name. Override `image.tag` only to select another build; chart `appVersion` identifies its default application build.
@@ -43,6 +43,18 @@ kubectl -n ai-gateway exec -it deploy/ai-gateway-ai-gateway -- aigctl setup init
 ```
 
 Inside the container aigctl uses the pod's own database access, so anyone allowed to exec into the gateway's pods can administer it. See [Management CLI](https://github.com/ricsam/ai-gateway/blob/main/docs/administration/cli.mdx).
+
+## Upgrading to 0.1.27
+
+This release adds no database migration and no settings; upgrading from 0.1.25 or 0.1.26 needs no special steps. From 0.1.22 through 0.1.24, the pre-upgrade migration Job also applies the 0.1.25 migration `0010_self_healing_credit_aggregates`, and from 0.1.19 through 0.1.21 the 0.1.22 migration `0009_vertex_ai` too, both described below, and the notes for earlier releases still apply.
+
+- **Every request is charged, whatever `X-Request-ID` it has.** The ID is for tracing only. It is still the completion's `id`, or the `X-Request-ID` header of a native endpoint's response, and it is still in the gateway's log lines and the ledger. A retry is another request and is charged as one, also with the same ID: the earlier promise to charge a repeated ID once is gone. If your clients retry by themselves, check how often, and send a new ID with every request if you store accounting by the completion's `id`. See [Request IDs](https://github.com/ricsam/ai-gateway/blob/main/docs/credits.mdx#request-ids).
+- **Refusals in OpenAI's format.** When a model provider's safety check or your own Bedrock guardrail stops a Chat Completion, the response now has OpenAI's `refusal` text and the gateway's `stop_details` (category and explanation) next to `finish_reason: "content_filter"`, for Claude and Gemini alike. Gemini's blocked answers, which finished with `stop` when Google added a reason, are reported the same way. A non-streaming refusal no longer carries tool calls, and clients should never run a tool call from a refused stream. The playground shows the refusal too. See [Refusals](https://github.com/ricsam/ai-gateway/blob/main/docs/chat-completions.mdx#refusals).
+- **Refusals that cost nothing.** Claude's refusals before any output that Anthropic doesn't bill (categories `cyber`, `cryptanalysis`, `general_harms` and `null`) now cost nothing. Their tokens stay in the usage history, with a description that says why. On the native Converse endpoints, this needs a request that asks for `stop_details`. See [Refusals that cost nothing](https://github.com/ricsam/ai-gateway/blob/main/docs/credits.mdx#refusals-that-cost-nothing).
+- **Refusals in the log.** The `Stop reason:` line names a refusal's category and covers Gemini's refusals too. `category=missing` means that Claude refused and Bedrock didn't return the category the gateway asked for; such a refusal is charged. If every streamed refusal logs it, please open an issue.
+- **Native `invoke-stream` charges fewer output tokens.** The tokens of a stream's first event were counted twice.
+- **Descriptions in the ledger.** **Admin → Ledger**, `GET /management/v1/usage/events` and `aigctl usage events -o wide` now show each event's description.
+- **If you query the database:** for calls from this release on, `usage_request_receipts.request_id` holds an ID of the gateway's own instead of the request ID. Join receipts to `credit_events` by `event_id` and `event_time`.
 
 ## Upgrading to 0.1.26
 
