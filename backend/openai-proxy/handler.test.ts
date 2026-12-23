@@ -27,6 +27,17 @@ let rejectRequest: ((input: ConverseCommandInput) => Error | undefined) | undefi
 let rejectInStream = false;
 /** Thrown by the stream after its events, as a broken connection or an upstream exception event is. */
 let streamFailure: unknown;
+/** Awaited before a provider answers, and before each event of a stream. */
+let beforeAnswer: (() => Promise<void>) | undefined;
+let beforeEvent: ((index: number) => Promise<void> | undefined) | undefined;
+/** The signal of every call to a provider. */
+let callSignals: AbortSignal[] = [];
+async function* paced(events: unknown[], failure?: unknown) {
+  for (const [index, event] of events.entries()) { await beforeEvent?.(index); yield event; }
+  if (failure !== undefined) throw failure;
+}
+/** Called when a request is admitted, which is before anything is sent to a provider. */
+let onAdmission: (() => void) | undefined;
 
 // In-memory reasoning replay store with the same user/model scoping as the database.
 type ReplayRow = ReplayEntry & { userId: string; modelId: string; requestId: string };
@@ -49,7 +60,7 @@ mock.module("../proxy-auth", () => {
 });
 mock.module("../credit-service", () => ({
   checkBalance: async () => 100,
-  checkCreditAdmission: async () => admission,
+  checkCreditAdmission: async () => { onAdmission?.(); return admission; },
   NO_COST: { total: 0, inputCost: 0, outputCost: 0, cacheReadCost: 0, cacheWrite5mCost: 0, cacheWrite1hCost: 0 },
   calculateCostBreakdown: () => ({ total: 0.01, inputCost: 0.001, outputCost: 0.002, cacheReadCost: 0.003, cacheWrite5mCost: 0.0015, cacheWrite1hCost: 0.0025 }),
   deductCredits: async (input: Record<string, unknown>) => {
@@ -83,23 +94,18 @@ mock.module("../reasoning-replay-store", () => ({
 mock.module("../bedrock", () => ({
   ProviderNotConfiguredError: class ProviderNotConfiguredError extends Error {},
   getBedrockClient: async () => ({
-    send: async (command: { input: ConverseCommandInput }) => {
+    send: async (command: { input: ConverseCommandInput }, { abortSignal }: { abortSignal: AbortSignal }) => {
       const streaming = command instanceof ConverseStreamCommand;
       sent.push({ streaming, input: command.input });
+      callSignals.push(abortSignal);
+      await beforeAnswer?.();
       if (command instanceof InvokeModelWithResponseStreamCommand) {
-        const events = invokeEvents;
-        return { body: (async function* () { for (const event of events) yield { chunk: { bytes: new TextEncoder().encode(JSON.stringify(event)) } }; })() };
+        return { body: paced(invokeEvents.map((event) => ({ chunk: { bytes: new TextEncoder().encode(JSON.stringify(event)) } })), streamFailure) };
       }
       const rejection = rejectRequest?.(command.input);
       if (rejection && !(streaming && rejectInStream)) throw rejection;
       if (!streaming) return converseOutput;
-      const events = streamEvents;
-      const failure = streamFailure;
-      return { stream: (async function* () {
-        if (rejection) throw rejection;
-        for (const event of events) yield event;
-        if (failure !== undefined) throw failure;
-      })() };
+      return { stream: rejection ? paced([], rejection) : paced(streamEvents, streamFailure) };
     },
   }),
 }));
@@ -112,10 +118,24 @@ const vertexModule = await import("../vertex");
 mock.module("../vertex", () => ({
   ...vertexModule,
   getVertexTarget: async () => ({ url: "https://vertex.test/chat/completions", apiKey: "key", projectId: "project", location: "eu" }),
-  sendVertexChatCompletion: async (_target: unknown, request: Record<string, unknown>) => {
+  sendVertexChatCompletion: async (_target: unknown, request: Record<string, unknown>, signal: AbortSignal) => {
     vertexRequests.push(request);
+    callSignals.push(signal);
+    // Like fetch: a signal that strikes fails the request, or the response while its body is read.
+    const struck = new Promise<never>((_resolve, reject) => { signal.addEventListener("abort", () => reject(signal.reason)); });
+    struck.catch(() => {});
+    await Promise.race([beforeAnswer?.(), struck]);
     if (!Array.isArray(vertexAnswer)) return Response.json(vertexAnswer);
-    return new Response([...vertexAnswer.map((event) => JSON.stringify(event)), "[DONE]"].map((data) => `data: ${data}\n\n`).join(""));
+    const events = vertexAnswer.map((event) => JSON.stringify(event));
+    const data = paced(streamFailure === undefined ? [...events, "[DONE]"] : events, streamFailure);
+    return new Response(new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        const next = await Promise.race([data.next(), struck]);
+        if (next.done) controller.close();
+        else controller.enqueue(new TextEncoder().encode(`data: ${next.value}\n\n`));
+      },
+      // No event is produced before the one before it was read.
+    }, { highWaterMark: 0 }));
   },
 }));
 mock.module("../thought-signature-store", () => ({
@@ -125,6 +145,7 @@ mock.module("../thought-signature-store", () => ({
 
 const { handleOpenAIProxy } = await import("./handler");
 const { handleBedrockProxy } = await import("../bedrock-proxy");
+const { callsFinished } = await import("../provider-calls");
 const { UPSTREAM_UNAVAILABLE_MESSAGE } = await import("../upstream-errors");
 
 const PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
@@ -155,6 +176,10 @@ beforeEach(() => {
   streamEvents = [{ messageStart: { role: "assistant" } }, { messageStop: { stopReason: "end_turn" } }];
   invokeEvents = [{ type: "message_stop" }];
   streamFailure = undefined;
+  beforeAnswer = undefined;
+  beforeEvent = undefined;
+  callSignals = [];
+  onAdmission = undefined;
   settlements = [];
   settlementFails = false;
   charged = 0.01;
@@ -641,6 +666,324 @@ describe("request IDs", () => {
   }
 });
 
+describe("clients that leave", () => {
+  const OPUS_55 = "eu.anthropic.claude-opus-5-5";
+  const GEMINI = "google/gemini-4-neon";
+  const BEDROCK_STREAMED = ["streamed chat (Bedrock)", "converse-stream", "invoke-stream"] as const;
+  const BUFFERED = ["chat (Bedrock)", "chat (Vertex AI)", "converse", "invoke"] as const;
+  const PATHS = [...BUFFERED, ...BEDROCK_STREAMED, "streamed chat (Vertex AI)"] as const;
+  type Path = typeof PATHS[number];
+  const levels = ["error", "warn", "info", "log"] as const;
+  let logs: string[];
+  let spies: Array<{ mockRestore(): void }> = [];
+  beforeEach(() => {
+    logs = [];
+    spies = levels.map((level) => spyOn(console, level).mockImplementation((...args: unknown[]) => { logs.push(args.map(String).join(" ")); }));
+  });
+  afterEach(() => { for (const spy of spies) spy.mockRestore(); });
+
+  const refusal = { type: "refusal", category: "cyber", explanation: null };
+  /** An answer in two parts with 12 input and 7 output tokens, or a refusal before any output, on every path. */
+  function answers(refused = false): void {
+    const text = ["First, ", "second."];
+    const output = refused ? 0 : 7;
+    const usage = { inputTokens: 12, outputTokens: output, totalTokens: 12 + output };
+    const stop = refused ? "content_filtered" : "end_turn";
+    streamEvents = [
+      { messageStart: { role: "assistant" } },
+      ...(refused ? [] : text.map((part) => ({ contentBlockDelta: { contentBlockIndex: 1, delta: { text: part } } }))),
+      { messageStop: { stopReason: stop, ...(refused && { additionalModelResponseFields: { delta: { stop_details: refusal } } }) } },
+      { metadata: { usage } },
+    ];
+    invokeEvents = [
+      { type: "message_start", message: { usage: { input_tokens: 12, output_tokens: 1 } } },
+      ...(refused ? [] : text.map((part) => ({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: part } }))),
+      { type: "message_delta", delta: refused ? { stop_reason: "refusal", stop_details: refusal } : { stop_reason: "end_turn" }, usage: { output_tokens: output } },
+      { type: "message_stop" },
+    ];
+    const vertexUsage = { prompt_tokens: 12, completion_tokens: 7, total_tokens: 19 };
+    vertexAnswer = [
+      ...text.map((content) => ({ choices: [{ index: 0, delta: { role: "assistant", content } }] })),
+      { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      { choices: [], usage: vertexUsage },
+    ];
+    converseOutput = { output: { message: { role: "assistant", content: [{ text: text.join("") }] } }, stopReason: stop, usage };
+  }
+
+  function start(path: Path) {
+    const vertex = path.includes("Vertex");
+    modelRow = vertex ? model({ modelId: GEMINI, provider: "vertex" }) : model({ modelId: OPUS_55 });
+    if (path === "invoke") converseOutput = { body: new TextEncoder().encode('{"content":[{"type":"text","text":"Done."}],"stop_reason":"end_turn","usage":{"input_tokens":12,"output_tokens":7}}') };
+    if (path === "chat (Vertex AI)") vertexAnswer = { choices: [{ index: 0, message: { role: "assistant", content: "Done." }, finish_reason: "stop" }], usage: { prompt_tokens: 12, completion_tokens: 7, total_tokens: 19 } };
+    const client = new AbortController();
+    const request = (body: unknown) => new Request("https://gateway.test/", { method: "POST", signal: client.signal, headers: { "x-request-id": "request-left" }, body: JSON.stringify(body) });
+    const response = path.includes("chat")
+      ? handleOpenAIProxy(request({ model: modelRow.modelId, stream: path.startsWith("streamed"), messages: [{ role: "user", content: "Hi" }] }))
+      : handleBedrockProxy(request({ modelId: OPUS_55, messages: [{ role: "user", content: [{ text: "Hi" }] }], additionalModelResponseFieldPaths: ["/delta/stop_details"], body: { max_tokens: 50, messages: [{ role: "user", content: "Hi" }] } }), path as "converse");
+    return { client, response };
+  }
+  /** Hold the provider's stream before one of its events. `reached` resolves once every event before it was read. */
+  function holdBefore(index: number) {
+    const { promise: gate, resolve: goOn } = Promise.withResolvers<void>();
+    const { promise: reached, resolve: reach } = Promise.withResolvers<void>();
+    beforeEvent = (next) => { if (next === index) { reach(); return gate; } };
+    return { reached, goOn };
+  }
+  const line = (path: Path, text: string) => logs.filter((entry) => entry.startsWith(`[${path.includes("chat") ? "OpenAI" : "Bedrock"} Proxy] ${text}`));
+  /** The whole answer was read, charged once, and logged with what it cost. */
+  function expectWholeCharge(path: Path) {
+    expect(settlements).toHaveLength(1);
+    expect(settlements[0]).toMatchObject({ amount: 0.01, inputTokens: 12, outputTokens: 7, requestId: "request-left" });
+    expect(callSignals).toHaveLength(1);
+    expect(callSignals[0]!.aborted).toBe(false);
+    expect(line(path, "Complete: request=request-left ")).toEqual([expect.stringMatching(/ charged=0\.010000 .*client=left$/)]);
+    expect(logs.filter((entry) => / (failed|canceled)/i.test(entry))).toEqual([]);
+  }
+  /** The request to the provider was canceled, which costs nothing and is logged once. */
+  function expectCanceled(path: Path) {
+    expect(settlements).toEqual([]);
+    expect(callSignals.map((signal) => signal.aborted)).toEqual([true]);
+    expect(line(path, "Client left, answer canceled and not charged: request=request-left ")).toHaveLength(1);
+    expect(logs.filter((entry) => /Complete:|failed|reading the answer/i.test(entry))).toEqual([]);
+  }
+  /** Start a call, and let its client leave before the given event of the stream. */
+  async function leaveBefore(path: Path, index: number, way: "connection" | "response") {
+    const { reached, goOn } = holdBefore(index);
+    const { client, response } = start(path);
+    const { body, status } = await response;
+    expect(status).toBe(200);
+    await reached;
+    if (way === "connection") client.abort(); else await body!.cancel();
+    goOn();
+    await callsFinished();
+  }
+  /** Start a call, and let its client leave before the provider answers. */
+  async function leaveBeforeAnswer(path: Path) {
+    const { promise: gate, resolve: goOn } = Promise.withResolvers<void>();
+    beforeAnswer = () => gate;
+    const { client, response } = start(path);
+    while (!callSignals.length) await Bun.sleep(1);
+    client.abort();
+    goOn();
+    await response;
+    await callsFinished();
+  }
+
+  for (const way of ["connection", "response"] as const) {
+    for (const path of BEDROCK_STREAMED) for (const [moment, index] of [["before the first event", 0], ["in the middle", 2], ["after the text", 3]] as const) {
+      test(`${path}: an answer whose client leaves ${moment} is read to its end and charged (${way})`, async () => {
+        answers();
+        await leaveBefore(path, index, way);
+        expectWholeCharge(path);
+        expect(line(path, "Client left, reading the answer to its end: request=request-left ")).toHaveLength(1);
+      });
+    }
+
+    for (const [moment, index] of [["before the first event", 0], ["in the middle", 1]] as const) {
+      test(`streamed chat (Vertex AI): an answer whose client leaves ${moment} is canceled and free (${way})`, async () => {
+        answers();
+        // Usage for a part of the answer doesn't change that.
+        (vertexAnswer as Array<{ usage?: unknown }>)[0]!.usage = { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15 };
+        await leaveBefore("streamed chat (Vertex AI)", index, way);
+        expectCanceled("streamed chat (Vertex AI)");
+      });
+    }
+
+    for (const [moment, index] of [["before the usage", 3], ["after the usage", 4]] as const) {
+      test(`streamed chat (Vertex AI): a complete answer whose client leaves ${moment} is charged (${way})`, async () => {
+        answers();
+        await leaveBefore("streamed chat (Vertex AI)", index, way);
+        expectWholeCharge("streamed chat (Vertex AI)");
+        expect(line("streamed chat (Vertex AI)", "Client left, reading the answer to its end: request=request-left ")).toHaveLength(1);
+      });
+    }
+  }
+
+  for (const path of BEDROCK_STREAMED) {
+    test(`${path}: a client that leaves before the provider answers is charged for the answer`, async () => {
+      answers();
+      await leaveBeforeAnswer(path);
+      expectWholeCharge(path);
+      expect(line(path, "Client left, reading the answer to its end: request=request-left ")).toHaveLength(1);
+    });
+
+    test(`${path}: nothing is charged when the provider breaks off without usage after the client left`, async () => {
+      answers();
+      streamEvents = streamEvents.slice(0, 2);
+      invokeEvents = invokeEvents.slice(1, 2);
+      streamFailure = Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+      beforeEvent = async () => { client.abort(); };
+      const { client, response } = start(path);
+      await response;
+      await callsFinished();
+      expect(settlements).toEqual([]);
+      expect(line(path, "Stream failed: request=request-left ")).toHaveLength(1);
+      expect(line(path, "Complete:")).toEqual([]);
+    });
+  }
+
+  for (const path of ["chat (Bedrock)", "converse", "invoke"] as const) {
+    test(`${path}: a client that leaves before the provider answers is charged for the answer`, async () => {
+      answers();
+      await leaveBeforeAnswer(path);
+      expectWholeCharge(path);
+    });
+  }
+
+  for (const path of ["chat (Vertex AI)", "streamed chat (Vertex AI)"] as const) {
+    test(`${path}: a client that leaves before the provider answers costs nothing, and the request is canceled`, async () => {
+      answers();
+      await leaveBeforeAnswer(path);
+      expectCanceled(path);
+    });
+  }
+
+  for (const path of BUFFERED) {
+    test(`${path}: a client that leaves after the answer arrived is charged for it`, async () => {
+      answers();
+      const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+      settlementGate = gate;
+      const { client, response } = start(path);
+      while (!settlements.length) await Bun.sleep(1);
+      client.abort();
+      release();
+      await response;
+      expectWholeCharge(path);
+    });
+  }
+
+  test("a Vertex AI answer that breaks off with its client there is charged as reported, also when the client leaves then", async () => {
+    answers();
+    vertexAnswer = [{ choices: [{ index: 0, delta: { content: "First, " } }], usage: { prompt_tokens: 12, completion_tokens: 7, total_tokens: 19 } }];
+    streamFailure = Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+    settlementGate = gate;
+    const { client, response } = start("streamed chat (Vertex AI)");
+    await response;
+    while (!settlements.length) await Bun.sleep(1);
+    client.abort();
+    release();
+    await callsFinished();
+    expect(settlements).toHaveLength(1);
+    expect(settlements[0]).toMatchObject({ inputTokens: 12, outputTokens: 7 });
+    expect(callSignals[0]!.aborted).toBe(false);
+    expect(logs.filter((entry) => /canceled/i.test(entry))).toEqual([]);
+  });
+
+  test("a client that leaves after an error is not logged", async () => {
+    for (const path of PATHS) {
+      answers();
+      beforeAnswer = async () => { throw Object.assign(new Error("Too many tokens"), { name: "ThrottlingException" }); };
+      const { client, response } = start(path);
+      expect((await response).status).toBeGreaterThanOrEqual(400);
+      client.abort();
+    }
+    expect(logs.filter((entry) => /client left/i.test(entry))).toEqual([]);
+  });
+
+  for (const path of PATHS) {
+    test(`${path}: a client that leaves before the request is sent costs nothing, and nothing is sent`, async () => {
+      answers();
+      onAdmission = () => client.abort();
+      const { client, response } = start(path);
+      expect((await response).status).toBe(400);
+      await callsFinished();
+      expect([sent, vertexRequests, settlements]).toEqual([[], [], []]);
+      expect(line(path, "Client left before the request was sent: request=request-left ")).toHaveLength(1);
+    });
+  }
+
+  for (const path of BEDROCK_STREAMED) {
+    test(`${path}: a refusal that isn't billed stays free without its client`, async () => {
+      answers(true);
+      beforeEvent = async () => { client.abort(); };
+      const { client, response } = start(path);
+      await response;
+      await callsFinished();
+      expect(settlements).toHaveLength(1);
+      expect(settlements[0]).toMatchObject({ amount: 0, inputTokens: 12, outputTokens: 0, description: expect.stringMatching(/^Not charged: refused before any output \(cyber\)\./) });
+      expect(line(path, "Complete: request=request-left ")).toEqual([expect.stringMatching(/ charged=0\.000000 .*client=left$/)]);
+    });
+  }
+
+  test("a client that stays is not logged as one that left", async () => {
+    for (const path of PATHS) {
+      answers();
+      await (await start(path).response).text();
+      await callsFinished();
+    }
+    expect(settlements).toHaveLength(PATHS.length);
+    expect(logs.filter((entry) => /client left|client=left/i.test(entry))).toEqual([]);
+  });
+
+  test("reasoning is stored only for a turn that the client got whole", async () => {
+    for (const [index, stored] of [[3, []], [4, ["text"]]] as const) {
+      answers();
+      replayRows = [];
+      streamEvents.splice(1, 0, { contentBlockDelta: { contentBlockIndex: 0, delta: { reasoningContent: { signature: "sig-1" } } } });
+      const { reached, goOn } = holdBefore(index);
+      modelRow = model({ modelId: OPUS_55 });
+      const client = new AbortController();
+      await handleOpenAIProxy(new Request("https://gateway.test/", { method: "POST", signal: client.signal, body: JSON.stringify({ model: OPUS_55, stream: true, reasoning_effort: "high", messages: [{ role: "user", content: "Hi" }] }) }));
+      await reached;
+      client.abort();
+      goOn();
+      await callsFinished();
+      expect(replayRows.map((row) => row.lookupKey.split(":")[0]!)).toEqual([...stored]);
+    }
+  });
+
+  test("a request that Bedrock rejects is not sent again without replayed reasoning once the client has left", async () => {
+    for (const inStream of [false, true]) {
+      answers();
+      sent = [];
+      rejectInStream = inStream;
+      modelRow = model({ modelId: OPUS_55 });
+      const client = new AbortController();
+      rejectRequest = () => { client.abort(); return Object.assign(new Error("thinking.adaptive.block_binding: Extra inputs are not permitted"), { name: "ValidationException" }); };
+      await handleOpenAIProxy(new Request("https://gateway.test/", { method: "POST", signal: client.signal, body: JSON.stringify({ model: OPUS_55, stream: true, reasoning_effort: "high", messages: [{ role: "user", content: "Hi" }] }) }));
+      await callsFinished();
+      expect(sent).toHaveLength(1);
+      expect(settlements).toEqual([]);
+    }
+  });
+
+  describe("and native streams that end in an error", () => {
+    const reset = () => Object.assign(new Error("Premature close"), { code: "ERR_STREAM_PREMATURE_CLOSE" });
+    for (const path of ["converse-stream", "invoke-stream"] as const) {
+      test(`${path}: after the last event, the answer is delivered and charged`, async () => {
+        answers();
+        streamFailure = reset();
+        const text = await (await start(path).response).text();
+        const events = path === "converse-stream" ? text.trim().split("\n").length : (text.match(/"type":"(message|content)/g) ?? []).length;
+        expect(events).toBe(5);
+        expect(settlements).toHaveLength(1);
+        expect(settlements[0]).toMatchObject({ amount: 0.01, inputTokens: 12, outputTokens: 7 });
+        expect(line(path, "Stream failed after its last event, response kept: request=request-left ")).toHaveLength(1);
+      });
+
+      test(`${path}: before it, the client gets the error and nothing is charged`, async () => {
+        answers();
+        streamEvents.pop(); streamEvents.pop();
+        invokeEvents.pop();
+        streamFailure = reset();
+        const { response } = start(path);
+        await expect((await response).text()).rejects.toThrow("Premature close");
+        await callsFinished();
+        expect(settlements).toEqual([]);
+        expect(line(path, "Stream failed: request=request-left ")).toHaveLength(1);
+      });
+    }
+
+    test("invoke-stream: other models end with Bedrock's metrics", async () => {
+      invokeEvents = [{ outputText: "Hi", completionReason: "FINISH", "amazon-bedrock-invocationMetrics": { inputTokenCount: 3, outputTokenCount: 1 } }];
+      streamFailure = reset();
+      expect(await (await start("invoke-stream").response).text()).toContain('"outputText":"Hi"');
+      expect(settlements).toHaveLength(1);
+    });
+  });
+});
+
 describe("reasoning replay through the OpenAI-compatible handler", () => {
   const OPUS_55 = "eu.anthropic.claude-opus-5-5";
   const BINDING_BETA = "thinking-binding-controls-2026-08-01";
@@ -934,24 +1277,6 @@ describe("lost upstream connections", () => {
     }
     expect(logs.warn.some((entry) => entry.includes("Upstream error: request=request-error") && entry.includes("ThrottlingException"))).toBe(true);
     expect(logs.error.some((entry) => entry.includes("Request failed: request=request-error") && entry.includes("reading 'usage'"))).toBe(true);
-  });
-
-  test("a client that leaves before the upstream answers is not an upstream failure", async () => {
-    const client = new AbortController();
-    rejectRequest = () => {
-      client.abort();
-      return Object.assign(new Error("Request aborted"), { name: "AbortError" });
-    };
-    const response = await handleOpenAIProxy(new Request("https://gateway.test/v1/chat/completions", {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-request-id": "request-left" },
-      body: JSON.stringify({ model: MODEL, stream: true, messages: [{ role: "user", content: "Hi" }] }),
-      signal: client.signal,
-    }));
-    expect(response.status).toBe(400);
-    expect((await response.json()).error.code).toBe("request_aborted");
-    expect(logs.error).toEqual([]);
-    expect(logs.info.some((entry) => entry.includes("Request canceled: request=request-left"))).toBe(true);
   });
 
   test("a stream that ends before messageStop ends with an error event instead of [DONE]", async () => {

@@ -5,6 +5,7 @@ import { parseArgs } from "node:util";
 import dotenv from "dotenv";
 import { generateRoutes, getGeneratedDir, GENERATED_SPA_ROUTES_FILE, readSpaRoutesManifest } from "./route-generator";
 import { createServeWrapper } from "./serve-wrapper";
+import { createShutdown } from "./shutdown";
 
 interface ServeOptions {
   projectRoot: string;
@@ -298,7 +299,7 @@ async function main() {
   const frontendDir = path.join(options.projectRoot, "frontend");
   const htmlBundle = await import(path.join(frontendDir, "index.html"));
 
-  globalThis.serve = createServeWrapper({
+  const serveApp = createServeWrapper({
     htmlBundle: htmlBundle.default,
     publicDir: path.join(frontendDir, "public"),
     baseHref,
@@ -307,15 +308,27 @@ async function main() {
     port: options.port,
     production: isProduction,
   });
+  let server: ReturnType<typeof serveApp> | undefined;
+  globalThis.serve = ((serveOptions: Parameters<typeof serveApp>[0]) => (server = serveApp(serveOptions))) as typeof Bun.serve;
   const { startMonthlyCreditResetScheduler } = await import("../backend/monthly-credit-reset-scheduler");
   const monthlyCreditResetScheduler = startMonthlyCreditResetScheduler();
   const { startReasoningReplayCleanup } = await import("../backend/reasoning-replay-store");
   const reasoningReplayCleanup = startReasoningReplayCleanup();
   const { startThoughtSignatureCleanup } = await import("../backend/thought-signature-store");
   const thoughtSignatureCleanup = startThoughtSignatureCleanup();
-  const shutdown = () => { monthlyCreditResetScheduler.stop(); reasoningReplayCleanup.stop(); thoughtSignatureCleanup.stop(); process.exit(0); };
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
+  const { callsFinished, runningCalls } = await import("../backend/provider-calls");
+  const shutdown = createShutdown({
+    async stopServer() {
+      monthlyCreditResetScheduler.stop(); reasoningReplayCleanup.stop(); thoughtSignatureCleanup.stop();
+      await server?.stop();
+    },
+    runningCalls,
+    callsFinished,
+    // In development, an open page's reload connection would hold the server.
+    deliveryLimit: isProduction ? 10_000 : 0,
+    exit: (code) => process.exit(code),
+  });
+  for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => { void shutdown(signal); });
 
   await import(path.join(options.projectRoot, "backend", "server.ts"));
   console.log(`[serve] Server running at ${baseUrl} (${mode}); route manifest: ${path.join(getGeneratedDir(options.projectRoot), GENERATED_SPA_ROUTES_FILE)}`);

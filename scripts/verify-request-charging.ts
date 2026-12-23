@@ -2,13 +2,16 @@
 // Verifies against real TimescaleDB that the gateway charges every request and settles each call
 // once, whatever request IDs clients send. All eight ways to call a model run with real
 // authentication, billing and ledger; only the providers are fixtures. Requests share one ID, one
-// after the other and at the same time, at the same and at another cost. Also covered: calls that
-// settle in one millisecond, a call settled again, a client that leaves during the settlement, long
-// IDs, IDs with a receipt from an earlier release, and the reports that count requests.
+// after the other and at the same time, at the same and at another cost. Clients also leave their
+// connection at every moment of a call, or stop reading: an answer from Bedrock is read to its end
+// and charged, one from Vertex AI is canceled and free unless it was complete. Also covered: calls
+// that settle in one millisecond, a call settled again, long IDs, IDs with a receipt from an
+// earlier release, and the reports that count requests.
 // Run separately from bun test, whose handler tests mock modules. Only the database this script
 // creates is modified; never point it at DATABASE_URL.
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { connect } from "node:net";
 import { join } from "node:path";
 import {
   BedrockRuntimeClient, ConverseCommand, ConverseStreamCommand, InvokeModelCommand, InvokeModelWithResponseStreamCommand,
@@ -40,37 +43,76 @@ const tokensAsked = (body: string) => Number(/Answer in (\d+) tokens/.exec(body)
 const cost = (tokens: number) => (1 + tokens) / 1000;
 const total = (costs: number[]) => costs.reduce((sum, value) => sum + Math.round(value * 1000), 0) / 1000;
 
-const events = async function* (values: unknown[]) { yield* values; };
+/** A long answer is far larger than what the sockets between the gateway and its client buffer. */
+const LONG = { parts: 3_000, characters: 10_000 };
+const answerParts = (body: string): string[] => body.includes("at length") ? Array(LONG.parts).fill("x".repeat(LONG.characters)) : ["Do", "ne."];
+
+/** The calls that reached a provider, those whose answer was read to its end, and those whose connection was closed before. */
+const provider = { called: 0, readToTheEnd: 0, canceled: 0 };
+/** Holds a provider before it answers (-1), or before one of its answer's events. */
+let hold: { before: number; reached: () => void; released: Promise<void> } | undefined;
+const pass = async (point: number) => { if (hold?.before === point) { hold.reached(); await hold.released; } };
+const events = async function* (values: unknown[]) {
+  for (const [index, value] of values.entries()) { await pass(index); yield value; }
+  provider.readToTheEnd++;
+};
 const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
 
-BedrockRuntimeClient.prototype.send = async function (command: { input: { body?: Uint8Array } }) {
+BedrockRuntimeClient.prototype.send = async function (command: { input: { body?: Uint8Array } }, options: { abortSignal: AbortSignal }) {
+  provider.called++;
+  options.abortSignal.addEventListener("abort", () => { provider.canceled++; });
+  await pass(-1);
   const { body, ...input } = command.input;
-  const outputTokens = tokensAsked(body ? new TextDecoder().decode(body) : JSON.stringify(input));
+  const request = body ? new TextDecoder().decode(body) : JSON.stringify(input);
+  const outputTokens = tokensAsked(request);
+  const parts = answerParts(request);
   const usage = { inputTokens: 1, outputTokens, totalTokens: 1 + outputTokens };
   if (command instanceof ConverseCommand) return { output: { message: { role: "assistant", content: [{ text: "Done." }] } }, stopReason: "end_turn", usage };
   if (command instanceof ConverseStreamCommand) return { stream: events([
-    { messageStart: { role: "assistant" } }, { contentBlockDelta: { contentBlockIndex: 0, delta: { text: "Done." } } },
+    { messageStart: { role: "assistant" } }, ...parts.map((text) => ({ contentBlockDelta: { contentBlockIndex: 0, delta: { text } } })),
     { messageStop: { stopReason: "end_turn" } }, { metadata: { usage } },
   ]) };
   if (command instanceof InvokeModelCommand) return { body: bytes({ role: "assistant", content: [{ type: "text", text: "Done." }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: outputTokens } }) };
   if (command instanceof InvokeModelWithResponseStreamCommand) return { body: events([
     { type: "message_start", message: { role: "assistant", content: [], usage: { input_tokens: 1, output_tokens: 1 } } },
-    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Done." } },
-    { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: outputTokens } },
+    ...parts.map((text) => ({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } })),
+    { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: outputTokens } }, { type: "message_stop" },
   ].map((event) => ({ chunk: { bytes: bytes(event) } }))) };
   throw new Error("Unexpected Bedrock command");
 } as unknown as typeof BedrockRuntimeClient.prototype.send;
 
+// Vertex AI is a server of its own, so that the gateway really has to close its connection to cancel a request.
+const vertex = Bun.serve({
+  port: 0, hostname: "127.0.0.1", idleTimeout: 255,
+  async fetch(call) {
+    provider.called++;
+    let over = false;
+    call.signal.addEventListener("abort", () => { if (!over) provider.canceled++; });
+    const body = await call.text();
+    await pass(-1);
+    const usage = { prompt_tokens: 1, completion_tokens: tokensAsked(body), total_tokens: 0 };
+    if (!(JSON.parse(body) as { stream?: boolean }).stream) {
+      over = true;
+      return Response.json({ choices: [{ index: 0, message: { role: "assistant", content: "Done." }, finish_reason: "stop" }], usage });
+    }
+    // It reports usage for a part of the answer too, which doesn't make a canceled one cost anything.
+    const chunks = [
+      ...answerParts(body).map((content, index) => ({ choices: [{ index: 0, delta: { role: "assistant", content } }], ...(index === 0 && { usage: { ...usage, completion_tokens: 1 } }) })),
+      { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }, { choices: [], usage },
+    ];
+    const data = events([...chunks.map((chunk) => JSON.stringify(chunk)), "[DONE]"]);
+    return new Response(new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        const next = await data.next();
+        over = !!next.done;
+        if (next.done) controller.close(); else controller.enqueue(new TextEncoder().encode(`data: ${next.value}\n\n`));
+      },
+    }));
+  },
+});
 const realFetch = globalThis.fetch;
-globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
-  if (!String(input instanceof Request ? input.url : input).includes("aiplatform")) return realFetch(input, init);
-  const request = JSON.parse(String(init?.body)) as { stream?: boolean };
-  const usage = { prompt_tokens: 1, completion_tokens: tokensAsked(String(init?.body)), total_tokens: 0 };
-  const answer = { role: "assistant", content: "Done." };
-  if (!request.stream) return Response.json({ choices: [{ index: 0, message: answer, finish_reason: "stop" }], usage });
-  const chunks = [{ choices: [{ index: 0, delta: answer }] }, { choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage }];
-  return new Response([...chunks.map((chunk) => JSON.stringify(chunk)), "[DONE]"].map((data) => `data: ${data}\n\n`).join(""));
-}, realFetch);
+globalThis.fetch = Object.assign((input: string | URL | Request, init?: RequestInit) =>
+  realFetch(String(input instanceof Request ? input.url : input).includes("aiplatform") ? vertex.url : input, init), realFetch);
 
 try {
   await admin.query(`CREATE DATABASE "${database}"`);
@@ -195,6 +237,10 @@ try {
   await checkLedger("settled-again", [{ user: "alice", cost: call.amount }], "a call settled again");
 
   // 4. A client that leaves during the settlement is charged once.
+  async function untilWaiting(what: string) {
+    const waiting = async () => (await admin.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = $1 AND wait_event_type = 'Lock'", [database])).rows[0].n > 0;
+    for (let tries = 0; !await waiting(); tries++) { assert.ok(tries < 200, what); await Bun.sleep(10); }
+  }
   for (const [path, stream] of Object.entries({ ...CHAT, ...NATIVE }).filter(([name]) => name.includes("stream"))) {
     const requestId = `left-${path.replace(/\W+/g, "-")}`;
     const lock = await pool.connect();
@@ -202,8 +248,7 @@ try {
       await lock.query("BEGIN");
       await lock.query(`SELECT 1 FROM "user" WHERE id = 'alice' FOR UPDATE`);
       const response = await stream("alice", requestId, 4);
-      const waiting = async () => (await admin.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = $1 AND wait_event_type = 'Lock'", [database])).rows[0].n > 0;
-      for (let tries = 0; !await waiting(); tries++) { assert.ok(tries < 200, `${path}: the settlement waits`); await Bun.sleep(10); }
+      await untilWaiting(`${path}: the settlement waits`);
       await response.body!.cancel();
     } finally { await lock.query("COMMIT"); lock.release(); }
     charged.alice.push(cost(4));
@@ -212,7 +257,124 @@ try {
     await checkLedger(requestId, [{ user: "alice", cost: cost(4) }], `${path}, a client that left`);
   }
 
-  // 5. The native endpoints take IDs of any length. The ledger keeps the first 1,000 characters.
+  // 5. Clients that leave their connection to a real server. A request that was not sent yet is dropped. An answer from
+  // Bedrock is read to its end and charged in full, whether or not any of it was delivered. One from Vertex AI is
+  // canceled and free, unless it was complete.
+  const { callsFinished } = await import("../backend/provider-calls");
+  let requestReceived: (signal: AbortSignal) => void = () => {};
+  const server = Bun.serve({
+    port: 0, hostname: "127.0.0.1", idleTimeout: 255,
+    fetch(request) {
+      requestReceived(request.signal);
+      const { pathname } = new URL(request.url);
+      return pathname.startsWith("/v1/") ? handlePublicChatCompletions(request) : handleBedrockProxy(request, pathname.slice(1) as Parameters<typeof handleBedrockProxy>[1]);
+    },
+  });
+  const lines: string[] = [];
+  const print = { log: console.log, info: console.info };
+  for (const level of ["log", "info"] as const) console[level] = (...args: unknown[]) => { lines.push(args.map(String).join(" ")); print[level](...args); };
+  const isStreamed = (path: string) => path.includes("stream");
+  const requestTo = (path: string, tokens: number, extra = "") => {
+    const text = `${question(tokens)}${extra}`;
+    const messages = [{ role: "user", content: text }];
+    if (path in CHAT) return { url: `${server.url}v1/chat/completions`, body: JSON.stringify({ model: path.includes("Vertex") ? GEMINI : CLAUDE, stream: isStreamed(path), messages }) };
+    return { url: `${server.url}${path}`, body: JSON.stringify({ modelId: CLAUDE, ...(path.startsWith("invoke") ? { body: { max_tokens: 50, messages } } : { messages: [{ role: "user", content: [{ text }] }] }) }) };
+  };
+  const headers = (requestId: string) => ({ authorization: `Bearer ${keys.alice}`, "content-type": "application/json", "x-request-id": requestId });
+  /** Send a request over a connection that is closed once `moment` resolves and `text` has arrived. Resolves when the server knows. */
+  async function leave(path: string, requestId: string, tokens: number, moment: Promise<unknown>, text = "") {
+    const client = new AbortController();
+    const noticed = new Promise<void>((resolve) => { requestReceived = (signal) => signal.addEventListener("abort", () => resolve()); });
+    const { url: target, body } = requestTo(path, tokens);
+    let received = "";
+    const answer = realFetch(target, { method: "POST", headers: headers(requestId), body, signal: client.signal }).then(async (response) => {
+      for await (const part of response.body!.pipeThrough(new TextDecoderStream())) received += part;
+    });
+    await Promise.race([moment, answer.then(() => { throw new Error(`${path}: an answer came before the client left: ${received}`); })]);
+    for (let tries = 0; !received.includes(text); tries++) { assert.ok(tries < 200, `${path}: ${text} arrives`); await Bun.sleep(5); }
+    client.abort();
+    await answer.catch(() => {});
+    await noticed;
+  }
+  const left = { charged: 0, free: 0 };
+  try {
+    for (const path of Object.keys({ ...CHAT, ...NATIVE })) {
+      const name = path.replace(/\W+/g, "-");
+      const dropped = `dropped-${name}`;
+      const lock = await pool.connect();
+      const before = provider.called;
+      try {
+        await lock.query("BEGIN");
+        await lock.query("LOCK TABLE aws_configuration, vertex_configuration IN ACCESS EXCLUSIVE MODE");
+        await leave(path, dropped, 3, untilWaiting(`${path}: the request waits`));
+      } finally { await lock.query("COMMIT"); lock.release(); }
+      await callsFinished();
+      assert.equal(provider.called, before, `${path}: nothing is sent for a client that left before`);
+      await checkLedger(dropped, [], `${path}, a client that left before its request was sent`);
+      assert.equal(lines.filter((line) => line.includes("Client left before the request was sent:") && line.includes(`request=${dropped} `)).length, 1, `${path}: the log says so`);
+
+      // Before the provider answers, and before an event of its answer: the first, the second of its two texts, and
+      // the one after them. With Vertex AI, that is the finish reason, and the client leaves once that has arrived.
+      const vertexAI = path.includes("Vertex");
+      const moments = !isStreamed(path) ? { "before-the-answer": -1 }
+        : vertexAI ? { "before-the-answer": -1, "before-its-first-event": 0, "in-the-middle": 1, "after-the-finish-reason": 3 }
+        : { "before-the-answer": -1, "before-its-first-event": 0, "in-the-middle": 2, "after-the-text": 3 };
+      for (const [moment, point] of Object.entries(moments)) {
+        const requestId = `${moment}-${name}`;
+        const context = `${path}, a client that left ${moment.replaceAll("-", " ")}`;
+        const free = vertexAI && moment !== "after-the-finish-reason";
+        const { promise: reached, resolve } = Promise.withResolvers<void>();
+        const { promise: released, resolve: release } = Promise.withResolvers<void>();
+        const seen = { ...provider };
+        hold = { before: point, reached: resolve, released };
+        await leave(path, requestId, 7, reached, moment === "after-the-finish-reason" ? '"finish_reason":"stop"' : "");
+        if (free) for (let tries = 0; provider.canceled === seen.canceled; tries++) { assert.ok(tries < 200, `${context}: the connection to the provider is closed`); await Bun.sleep(5); }
+        release();
+        await callsFinished();
+        hold = undefined;
+        const own = lines.filter((line) => line.includes(`request=${requestId} `));
+        if (free) {
+          left.free++;
+          await checkLedger(requestId, [], context);
+          assert.equal(own.filter((line) => line.includes("Client left, answer canceled and not charged:")).length, 1, `${context}: the log says so`);
+          assert.ok(!own.some((line) => line.includes("Complete:")), `${context}: nothing is settled`);
+          continue;
+        }
+        left.charged++;
+        charged.alice.push(cost(7));
+        await checkLedger(requestId, [{ user: "alice", cost: cost(7) }], context);
+        assert.equal(provider.canceled, seen.canceled, `${context}: the request isn't canceled`);
+        if (isStreamed(path)) assert.equal(provider.readToTheEnd, seen.readToTheEnd + 1, `${context}: the answer is read to its end`);
+        const complete = own.filter((line) => line.includes("Complete:"));
+        assert.equal(complete.length, 1, `${context}: one line in the log`);
+        assert.match(complete[0]!, / charged=0\.008000 .*client=left$/, `${context}: the log says what it cost`);
+      }
+
+      // A client that stops reading doesn't hold the provider up, and gets all of its answer once it goes on.
+      if (!isStreamed(path)) continue;
+      const requestId = `slow-${name}`;
+      const { url: target, body } = requestTo(path, 9, " at length");
+      const socket = connect(server.port!, "127.0.0.1");
+      await new Promise((resolve) => socket.once("connect", resolve));
+      socket.pause();
+      const whole = provider.readToTheEnd;
+      socket.write(`POST ${new URL(target).pathname} HTTP/1.1\r\nhost: gateway\r\nconnection: close\r\ncontent-length: ${body.length}\r\n${Object.entries(headers(requestId)).map(([key, value]) => `${key}: ${value}\r\n`).join("")}\r\n${body}`);
+      for (let tries = 0; provider.readToTheEnd === whole; tries++) { assert.ok(tries < 1_000, `${path}: a slow client doesn't hold the answer up`); await Bun.sleep(10); }
+      await callsFinished();
+      charged.alice.push(cost(9));
+      await checkLedger(requestId, [{ user: "alice", cost: cost(9) }], `${path}, a slow client`);
+      let size = 0;
+      socket.on("data", (part: Buffer) => { size += part.length; });
+      await new Promise((resolve, reject) => { socket.once("end", resolve); socket.once("error", reject); socket.resume(); });
+      socket.destroy();
+      assert.ok(size > LONG.parts * LONG.characters, `${path}: a slow client gets its whole answer (${size} bytes)`);
+    }
+  } finally {
+    Object.assign(console, print);
+    await server.stop(true);
+  }
+
+  // 6. The native endpoints take IDs of any length. The ledger keeps the first 1,000 characters.
   const random = (from: number, to: number) => Array.from({ length: 4_000 }, () => String.fromCharCode(from + Math.floor(Math.random() * (to - from)))).join("");
   for (const longId of [random(0x21, 0x7e), random(0xc0, 0xff)]) for (const path of Object.keys(NATIVE)) {
     await send(path, "alice", longId, 2);
@@ -220,7 +382,7 @@ try {
     assert.ok(rows.length > 0 && rows.every((row) => row.cost === cost(2) && row.settlement), `${path}: a long ID is charged`);
   }
 
-  // 6. Reports count every request.
+  // 7. Reports count every request.
   const requests = charged.alice.length;
   const spent = total(charged.alice);
   const read = async (response: Response) => { assert.equal(response.status, 200, await response.clone().text()); return await response.json() as any; };
@@ -246,15 +408,16 @@ try {
   const listed = await aigctl("usage", "events", "--user", "alice", "--limit", "1000") as Array<{ id: string; type: string }>;
   assert.equal(new Set(listed.filter((event) => event.type === "usage").map((event) => event.id)).size, requests);
 
-  // 7. Every usage event has a receipt of its own, and every ledger adds up to its balance.
+  // 8. Every usage event has a receipt of its own, and every ledger adds up to its balance.
   const paired = await pool.query(`SELECT count(*)::int AS events, count(DISTINCT r.request_id)::int AS receipts
     FROM credit_events e LEFT JOIN usage_request_receipts r ON r.event_id = e.id AND r.event_time = e.time WHERE e.type = 'usage'`);
   assert.deepEqual(paired.rows[0], { events: requests + charged.bob.length, receipts: requests + charged.bob.length });
   const unreconciled = await pool.query(`SELECT u.id FROM "user" u WHERE u.credit_balance <> COALESCE((SELECT SUM(credits_added - credits_consumed) FROM credit_events e WHERE e.user_id = u.id), 0)`);
   assert.deepEqual(unreconciled.rows, []);
-  console.log(`Request charging verification passed: ${requests + charged.bob.length} calls charged once each, with repeated IDs on all eight inference paths (in turn and at the same time, same and other cost, two users), an ID with an earlier release's receipt, calls of one millisecond, calls settled again, clients that leave during the settlement, long IDs, and every report's request count.`);
+  console.log(`Request charging verification passed: ${requests + charged.bob.length} calls charged once each, with repeated IDs on all eight inference paths (in turn and at the same time, same and other cost, two users), an ID with an earlier release's receipt, calls of one millisecond, calls settled again, long IDs, slow clients, and every report's request count. Of the clients that left, ${left.charged} were charged for the whole answer, and ${left.free} got theirs from Vertex AI canceled for free.`);
 } finally {
   globalThis.fetch = realFetch;
+  await vertex.stop(true);
   await applicationPool?.end();
   try {
     if (manifest.created) await admin.query(`DROP DATABASE "${database}"`);

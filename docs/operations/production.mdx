@@ -14,6 +14,40 @@ Readiness does not require AWS. Use the AWS connection test and a low-cost model
 
 When PostgreSQL drops the gateway's connections, as it does when it restarts, fails over or recovers from running out of memory, the gateway keeps running: `/healthz` still answers, `/readyz` answers `503` until the database accepts queries again, and requests that need the database fail until then. Later queries open new connections. The log has a `[db] Database connection lost:` line with the reason, such as PostgreSQL's message and error code, for each connection that was dropped.
 
+## Shutdown
+
+On `SIGTERM` or `SIGINT`, the gateway takes no new connections and finishes the model calls that are running, also Bedrock's answers for [clients that have left](/docs/credits#stopped-answers), so that all of them are charged. It exits as soon as that is done and the clients that stayed have their answers; a client that doesn't take its answer holds it for at most 10 seconds more. A second signal stops it at once.
+
+How long it may take is up to whoever sent the signal. When the grace period is over, Kubernetes and Docker kill the container. Clients then lose the answers that are still running, and the gateway can't charge for them.
+
+| | Default grace period | Set it with |
+| --- | --- | --- |
+| [Helm chart](/docs/deployment/helm#rolling-updates-and-running-answers) | 1 hour | `terminationGracePeriodSeconds` |
+| [Docker Compose](/docs/deployment/docker-compose#stop-and-update) | 10 seconds | `stop_grace_period` or `--timeout` |
+| Docker | 10 seconds | `docker stop --timeout` |
+
+Most answers end within minutes, and the wait ends with them. Amazon Bedrock ends a call to a Claude or Nova model after 60 minutes, and the gateway gives any call up after 65.
+
+The log says what the gateway waits for:
+
+```text
+[serve] SIGTERM: finishing 3 model calls before stopping (a second signal stops at once)
+[serve] Every model call is finished; stopping
+```
+
+## Clients that leave
+
+When a client closes its connection before it has its answer, the gateway [cancels the request or finishes and charges it](/docs/credits#stopped-answers). The log says which, with the request ID as `request=`:
+
+| Log line | Meaning |
+| --- | --- |
+| `Client left, reading the answer to its end:` | The client left during a stream, which is read on and charged |
+| `Complete:` with `client=left` at its end | That answer is over; the line has its tokens and what was charged |
+| `Client left, answer canceled and not charged:` | The client of a Vertex AI model left before the answer was complete |
+| `Client left before the request was sent:` | Nothing was sent to the provider, and nothing is charged |
+
+`after=` is how long the client waited. Many clients that leave after the same time have probably run into a timeout, their own or that of a proxy before the gateway, and on Bedrock their users pay for answers they never see. See [When the client leaves](/docs/chat-completions#when-the-client-leaves).
+
 ## Analytics aggregates
 
 The analytics charts and summaries read three TimescaleDB continuous aggregates of the credit ledger, `credit_events_5m`, `credit_events_1h` and `credit_events_1d`, which TimescaleDB's job scheduler refreshes in the background. Balances, `/v1/credits` and usage history read the ledger itself. The refresh policies have no start offset: each run refreshes every period that is still out of date, so after the scheduler was down, the first runs fill that time in. Until migration `0010_self_healing_credit_aggregates`, the policies refreshed only the last 30 minutes, 3 hours and 3 days, and the rest of a longer outage was never refreshed: charts showed no usage for it, and balance burn-downs, which add up the whole ledger before their range, were off in every range.

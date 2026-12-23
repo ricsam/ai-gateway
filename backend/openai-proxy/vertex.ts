@@ -5,7 +5,8 @@
  * downloads happen in the handler before this; here the request is built,
  * sent, billed and returned, Gemini's thought summaries are returned as
  * `reasoning_content`, its blocked answers as refusals, and its thought
- * signatures are stored and put back (see transform/vertex.ts).
+ * signatures are stored and put back (see transform/vertex.ts). An answer that
+ * its client doesn't wait for is canceled and costs nothing (see VertexCall).
  */
 import { validateAliasSettings } from "../../shared/alias-options";
 import { isReasoningEffort, resolveEffortLevel, resolveReasoningProfile } from "../../shared/reasoning";
@@ -13,14 +14,15 @@ import { calculateCostBreakdown, deductCredits } from "../credit-service";
 import type { RoutingAlias } from "../model-routing";
 import type { ProxyPrincipal } from "../proxy-auth";
 import type { modelsTable } from "../schema";
-import { isControllerClosedError } from "../stream-utils";
+import { callLimit, trackCall } from "../provider-calls";
+import { clientStream } from "../stream-utils";
 import { loadThoughtSignatures, saveThoughtSignatures } from "../thought-signature-store";
 import { describeError, UPSTREAM_UNAVAILABLE_MESSAGE } from "../upstream-errors";
 import {
   getVertexTarget, sendVertexChatCompletion, VertexApiError, VertexNotConfiguredError, VertexUnavailableError, vertexModelName,
 } from "../vertex";
 import type { ResolvedImage } from "./images";
-import { errorResponse, logAbnormalStopReason, logUpstreamError, playgroundCreditUsage, STREAM_INTERRUPTED_MESSAGE, type MappedUpstreamError } from "./responses";
+import { clientAbortedResponse, clientLeftResponse, errorResponse, logAbnormalStopReason, logUpstreamError, playgroundCreditUsage, STREAM_INTERRUPTED_MESSAGE, type MappedUpstreamError } from "./responses";
 import { googleRefusal, refusedMessage } from "./transform/refusal";
 import type { OpenAIChatCompletionRequest, OpenAIError, OpenAIUsage } from "./transform/types";
 import { settledUsage } from "./transform/usage";
@@ -48,6 +50,33 @@ export interface VertexChatParams {
 
 class VertexRequestError extends Error {
   constructor(message: string, readonly code: string, readonly param: string) { super(message); }
+}
+
+/**
+ * A request to Vertex AI. It ends with its client: when the client leaves before the answer is complete, the request
+ * is canceled and costs nothing. A complete answer is charged, with or without its client.
+ */
+class VertexCall {
+  private readonly startedAt = performance.now();
+  private readonly cancellation = new AbortController();
+  private complete = false;
+  /** Ends the request when it is canceled, or when it runs for too long. */
+  readonly signal = AbortSignal.any([this.cancellation.signal, callLimit()]);
+
+  constructor(private readonly description: string) {}
+
+  get canceled(): boolean { return this.cancellation.signal.aborted; }
+  get elapsed(): string { return `${Math.round(performance.now() - this.startedAt)}ms`; }
+
+  /** Nothing is canceled any more: the answer is complete, or it ended without being so. */
+  close(): void { this.complete = true; }
+
+  clientLeft(): void {
+    if (this.canceled) return;
+    const outcome = this.complete ? "reading the answer to its end" : "answer canceled and not charged";
+    console.info(`[OpenAI Proxy] Client left, ${outcome}: ${this.description} after=${this.elapsed}`);
+    if (!this.complete) this.cancellation.abort();
+  }
 }
 
 /**
@@ -108,7 +137,7 @@ async function storeSignatures(principal: ProxyPrincipal, model: Model, signatur
 }
 
 /** Bill a response's usage and return the usage the client gets with its cost. Throws when settlement fails. */
-async function settle(params: Pick<VertexChatParams, "principal" | "model" | "requestId" | "settlementId"> & { billed: BilledUsage; usage: OpenAIUsage; streaming: boolean }) {
+async function settle(params: Pick<VertexChatParams, "principal" | "model" | "requestId" | "settlementId"> & { billed: BilledUsage; usage: OpenAIUsage; streaming: boolean; clientLeft: () => boolean }) {
   const { principal, model, requestId, settlementId, billed } = params;
   const costs = calculateCostBreakdown({
     inputTokens: billed.inputTokens,
@@ -140,7 +169,7 @@ async function settle(params: Pick<VertexChatParams, "principal" | "model" | "re
     cacheWrite1hCost: 0,
   });
   console.log(
-    `[OpenAI Proxy] Complete: request=${requestId} model=${model.modelId} provider=vertex input=${billed.inputTokens} cacheRead=${billed.cacheReadTokens} output=${billed.outputTokens} actualCost=${costs.total.toFixed(6)} charged=${settlement.creditsCharged.toFixed(6)} balanceAfter=${settlement.balanceAfter.toFixed(6)} partial=${settlement.partiallyCharged}`,
+    `[OpenAI Proxy] Complete: request=${requestId} model=${model.modelId} provider=vertex input=${billed.inputTokens} cacheRead=${billed.cacheReadTokens} output=${billed.outputTokens} actualCost=${costs.total.toFixed(6)} charged=${settlement.creditsCharged.toFixed(6)} balanceAfter=${settlement.balanceAfter.toFixed(6)} partial=${settlement.partiallyCharged}${params.clientLeft() ? " client=left" : ""}`,
   );
   return { usage: settledUsage(params.usage, costs, settlement), settlement };
 }
@@ -177,24 +206,24 @@ export async function handleVertexChatCompletion(params: VertexChatParams): Prom
     console.log(`[OpenAI Proxy] Thought signatures: request=${requestId} model=${model.modelId} restored=${restored} placeholders=${placeholders}`);
   }
 
-  const upstreamAbort = new AbortController();
-  const onAbort = () => upstreamAbort.abort(new Error("Client request aborted"));
-  if (signal.aborted) onAbort(); else signal.addEventListener("abort", onAbort);
+  const call = new VertexCall(`request=${requestId} model=${model.modelId} stream=${streaming}`);
+  const onLeave = () => call.clientLeft();
   try {
     const target = await getVertexTarget(model.region);
-    const response = await sendVertexChatCompletion(target, request, upstreamAbort.signal);
-    if (streaming) return streamResponse(params, response, upstreamAbort, onAbort);
-    signal.removeEventListener("abort", onAbort);
-    return await completeResponse(params, await response.json());
+    if (signal.aborted) return clientLeftResponse(requestId, model.modelId);
+    signal.addEventListener("abort", onLeave);
+    const response = await sendVertexChatCompletion(target, request, call.signal);
+    if (streaming) return streamResponse(params, call, response);
+    const answer = await response.json();
+    call.close();
+    return await completeResponse(params, answer);
   } catch (error) {
-    signal.removeEventListener("abort", onAbort);
-    if (signal.aborted) {
-      console.info(`[OpenAI Proxy] Request canceled: request=${requestId} model=${model.modelId} stream=${streaming} before the upstream answered`);
-      return errorResponse("Client request aborted", "invalid_request_error", 400, "request_aborted");
-    }
+    if (call.canceled) return clientAbortedResponse();
     const mapped = mapVertexError(error);
     logUpstreamError(mapped, error, requestId, model.modelId, streaming);
     return errorResponse(mapped.message, mapped.type, mapped.status, mapped.code);
+  } finally {
+    signal.removeEventListener("abort", onLeave);
   }
 }
 
@@ -230,7 +259,7 @@ async function completeResponse(params: VertexChatParams, raw: unknown): Promise
     result.usage = { ...usage, cost_details: { currency: "USD", status: "unavailable" } };
   } else {
     try {
-      const settled = await settle({ ...params, billed, usage, streaming: false });
+      const settled = await settle({ ...params, billed, usage, streaming: false, clientLeft: () => params.signal.aborted });
       result.usage = settled.usage;
       if (principal.credentialType === "session") result.credit_usage = playgroundCreditUsage(settled.settlement);
     } catch (error) {
@@ -251,122 +280,94 @@ function streamEventError(event: unknown): { message: string } | undefined {
   return { message };
 }
 
-function streamResponse(params: VertexChatParams, response: Response, upstreamAbort: AbortController, onAbort: () => void): Response {
+function streamResponse(params: VertexChatParams, call: VertexCall, response: Response): Response {
   const { body, model, principal, requestId, signal } = params;
-  const startedAt = performance.now();
-  const created = unixTimestamp();
+  const client = clientStream(signal, () => call.clientLeft());
   const encoder = new TextEncoder();
-  const capture = new StreamingSignatureCapture();
-  let closed = false;
+  const chunkHead = { id: requestId, object: "chat.completion.chunk", created: unixTimestamp(), model: body.model };
+  const send = (data: Json) => { if (!client.left) client.send(encoder.encode(`data: ${JSON.stringify(data)}\n\n`)); };
 
-  const stream = new ReadableStream<Uint8Array>({
-    async start(controller) {
-      const canceled = () => closed || signal.aborted || upstreamAbort.signal.aborted;
-      const enqueue = (text: string): boolean => {
-        if (canceled()) return false;
-        try {
-          controller.enqueue(encoder.encode(text));
-          return true;
-        } catch (error) {
-          if (!isControllerClosedError(error)) throw error;
-          closed = true;
-          upstreamAbort.abort(error);
-          return false;
+  /** Pass Vertex AI's events on until the answer ends or is canceled, then settle the call. */
+  const readAnswer = async (): Promise<void> => {
+    // Flush a first byte and keep the connection alive while Gemini thinks.
+    const heartbeatBytes = encoder.encode(": heartbeat\n\n");
+    client.send(heartbeatBytes);
+    const heartbeat = setInterval(() => { if (!client.send(heartbeatBytes)) clearInterval(heartbeat); }, 5_000);
+
+    const converter = new StreamingChoices();
+    const capture = new StreamingSignatureCapture();
+    let rawUsage: VertexUsage | undefined;
+    let done = false;
+    let failure: { message: string; code: string } | undefined;
+    let chunks = 0;
+    try {
+      for await (const data of sseData(response.body!)) {
+        if (data.trim() === "[DONE]") { done = true; break; }
+        let event: unknown;
+        try { event = JSON.parse(data); } catch {
+          console.warn(`[OpenAI Proxy] Unparsable Vertex stream event: request=${requestId} model=${model.modelId}`);
+          continue;
         }
-      };
-      const send = (chunk: Json) => enqueue(`data: ${JSON.stringify(chunk)}\n\n`);
-      // Flush a first byte and keep the connection alive while Gemini thinks.
-      enqueue(": heartbeat\n\n");
-      const heartbeat = setInterval(() => { if (canceled()) clearInterval(heartbeat); else enqueue(": heartbeat\n\n"); }, 5_000);
+        const eventError = streamEventError(event);
+        if (eventError) { failure = { message: eventError.message, code: "upstream_error" }; break; }
+        if (!isObject(event)) continue;
+        if (isObject(event.usage)) rawUsage = event.usage as VertexUsage;
+        const choice = Array.isArray(event.choices) ? event.choices.find(isObject) : undefined;
+        if (!choice) continue;
+        // Only usage follows the finish reason: the answer is complete.
+        if (finishReason(choice.finish_reason)) call.close();
+        capture.delta(choice.delta);
+        chunks++;
+        for (const converted of converter.convert(choice)) send({ ...chunkHead, choices: [converted] });
+      }
+    } catch (error) {
+      if (!call.canceled) {
+        failure = { message: STREAM_INTERRUPTED_MESSAGE, code: "stream_interrupted" };
+        console.error(`[OpenAI Proxy] Vertex stream read failed: request=${requestId} model=${model.modelId} error=${describeError(error)}`);
+      }
+    } finally {
+      clearInterval(heartbeat);
+    }
+    if (call.canceled) return;
+    call.close();
 
-      const converter = new StreamingChoices();
-      let rawUsage: VertexUsage | undefined;
-      let done = false;
-      let failure: { message: string; code: string } | undefined;
-      let chunks = 0;
+    const { refusal } = converter;
+    if (refusal) logAbnormalStopReason("content_filter", model, requestId, true, refusal);
+    if (!done) {
+      failure ??= { message: STREAM_INTERRUPTED_MESSAGE, code: "stream_interrupted" };
+      console.error(`[OpenAI Proxy] Stream failed: request=${requestId} model=${model.modelId} provider=vertex after=${call.elapsed} chunks=${chunks} usage=${rawUsage ? "reported" : "none"} error=${failure.message}`);
+    }
+
+    // What the upstream reported is charged, also for a cut-off stream.
+    const { usage, billed } = vertexUsage(rawUsage, model.cacheReadPricePerMTok !== null);
+    if (rawUsage) {
       try {
-        for await (const data of sseData(response.body!)) {
-          if (canceled()) break;
-          if (data.trim() === "[DONE]") { done = true; break; }
-          let event: unknown;
-          try { event = JSON.parse(data); } catch {
-            console.warn(`[OpenAI Proxy] Unparsable Vertex stream event: request=${requestId} model=${model.modelId}`);
-            continue;
-          }
-          const eventError = streamEventError(event);
-          if (eventError) { failure = { message: eventError.message, code: "upstream_error" }; break; }
-          if (!isObject(event)) continue;
-          if (isObject(event.usage)) rawUsage = event.usage as VertexUsage;
-          const choice = Array.isArray(event.choices) ? event.choices.find(isObject) : undefined;
-          if (!choice) continue;
-          capture.delta(choice.delta);
-          chunks++;
-          if (!converter.convert(choice).every((converted) => send({
-            id: requestId, object: "chat.completion.chunk", created, model: body.model, choices: [converted],
-          }))) break;
-        }
+        const settled = await settle({ ...params, billed, usage, streaming: true, clientLeft: () => client.left });
+        send({ ...chunkHead, choices: [], usage: settled.usage, ...(principal.credentialType === "session" && { credit_usage: playgroundCreditUsage(settled.settlement) }) });
       } catch (error) {
-        if (!canceled()) {
-          failure = { message: STREAM_INTERRUPTED_MESSAGE, code: "stream_interrupted" };
-          console.error(`[OpenAI Proxy] Vertex stream read failed: request=${requestId} model=${model.modelId} error=${describeError(error)}`);
-        }
-      } finally {
-        clearInterval(heartbeat);
-        signal.removeEventListener("abort", onAbort);
+        console.error(`[OpenAI Proxy] Stream billing error: request=${requestId} model=${model.modelId}`, error instanceof Error ? error.message : error);
+        if (principal.credentialType !== "session") send({ ...chunkHead, choices: [], usage: { ...usage, cost_details: { currency: "USD", status: "failed" } } });
+        else if (done) client.fail(new Error("The response completed, but playground credits could not be settled"));
       }
+    } else if (done) {
+      console.warn(`[OpenAI Proxy] Stream completed with no usage: request=${requestId} model=${model.modelId}`);
+      send({ ...chunkHead, choices: [], usage: { ...usage, cost_details: { currency: "USD", status: "unavailable" } } });
+    }
 
-      const { refusal } = converter;
-      if (refusal) logAbnormalStopReason("content_filter", model, requestId, true, refusal);
-      const outcome = done ? "complete" : canceled() ? "canceled" : "failed";
-      if (outcome === "failed") {
-        failure ??= { message: STREAM_INTERRUPTED_MESSAGE, code: "stream_interrupted" };
-        console.error(`[OpenAI Proxy] Stream failed: request=${requestId} model=${model.modelId} provider=vertex after=${Math.round(performance.now() - startedAt)}ms chunks=${chunks} usage=${rawUsage ? "reported" : "none"} error=${failure.message}`);
-      } else if (outcome === "canceled") {
-        console.info(`[OpenAI Proxy] Stream canceled: request=${requestId} model=${model.modelId} ${rawUsage ? "billed using reported usage" : "no usage reported, not billed"}`);
-      }
+    // Signatures must be findable when the client sends its next request. A refused turn must not be sent back.
+    if (done && !refusal) await storeSignatures(principal, model, capture.finish(), requestId);
 
-      // What the upstream reported is charged, also for a cut-off or canceled stream.
-      const { usage, billed } = vertexUsage(rawUsage, model.cacheReadPricePerMTok !== null);
-      let settledOk = true;
-      if (rawUsage) {
-        try {
-          const settled = await settle({ ...params, billed, usage, streaming: true });
-          send({ id: requestId, object: "chat.completion.chunk", created, model: body.model, choices: [], usage: settled.usage,
-            ...(principal.credentialType === "session" && { credit_usage: playgroundCreditUsage(settled.settlement) }) });
-        } catch (error) {
-          console.error(`[OpenAI Proxy] Stream billing error: request=${requestId} model=${model.modelId}`, error instanceof Error ? error.message : error);
-          if (principal.credentialType === "session") settledOk = false;
-          else send({ id: requestId, object: "chat.completion.chunk", created, model: body.model, choices: [], usage: { ...usage, cost_details: { currency: "USD", status: "failed" } } });
-        }
-      } else if (outcome === "complete") {
-        console.warn(`[OpenAI Proxy] Stream completed with no usage: request=${requestId} model=${model.modelId}`);
-        send({ id: requestId, object: "chat.completion.chunk", created, model: body.model, choices: [], usage: { ...usage, cost_details: { currency: "USD", status: "unavailable" } } });
-      }
+    if (done) client.send(encoder.encode("data: [DONE]\n\n"));
+    else if (failure) send({ error: { message: failure.message, type: "server_error", code: failure.code, param: null } } satisfies OpenAIError);
+    client.close();
+  };
 
-      // Signatures must be findable when the client sends its next request. A refused turn must not be sent back.
-      if (outcome === "complete" && !refusal) await storeSignatures(principal, model, capture.finish(), requestId);
-
-      if (canceled()) return;
-      try {
-        if (!settledOk && outcome === "complete") {
-          controller.error(new Error("The response completed, but playground credits could not be settled"));
-          return;
-        }
-        if (outcome === "complete") enqueue("data: [DONE]\n\n");
-        else if (failure) enqueue(`data: ${JSON.stringify({ error: { message: failure.message, type: "server_error", code: failure.code, param: null } } satisfies OpenAIError)}\n\n`);
-        controller.close();
-      } catch (error) {
-        if (!isControllerClosedError(error)) throw error;
-      }
-    },
-    cancel(reason) {
-      closed = true;
-      console.info(`[OpenAI Proxy] Stream canceled: request=${requestId} model=${model.modelId} ${typeof reason === "string" ? reason : "consumer canceled stream"}`);
-      upstreamAbort.abort(reason);
-    },
+  trackCall(readAnswer()).catch((error) => {
+    console.error(`[OpenAI Proxy] Stream failed: request=${requestId} model=${model.modelId} provider=vertex`, error);
+    client.fail(error);
   });
 
-  return new Response(stream, {
+  return new Response(client.body, {
     headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "Connection": "keep-alive" },
   });
 }

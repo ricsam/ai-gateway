@@ -14,6 +14,8 @@ type Attachment = { id: string; name: string; dataUrl: string };
 type ChatMessage = { role: "user" | "assistant"; content: string; images?: Attachment[]; reasoning?: string; refusal?: string };
 type Usage = { prompt_tokens: number; completion_tokens: number; total_tokens: number };
 type CreditUsage = { actual_cost: number; credits_charged: number; balance_after: number; partially_charged: boolean };
+/** A request for an answer. `complete`: its finish reason has arrived. `stopped`: its text is ignored, but it is read on for its cost. */
+type Run = { controller: AbortController; complete: boolean; stopped: boolean };
 
 const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 const MAX_IMAGE_BYTES = Math.floor(3.75 * 1024 * 1024);
@@ -61,8 +63,11 @@ function Playground() {
   const [creditUsage, setCreditUsage] = useState<CreditUsage | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [streaming, setStreaming] = useState(false);
+  /** Whether stopping the current answer cancels it, which is free until it is complete. Otherwise all of it is charged. */
+  const [cancels, setCancels] = useState(false);
+  const [stopped, setStopped] = useState<"canceled" | "charged" | null>(null);
   const [dragging, setDragging] = useState(false);
-  const abortRef = useRef<AbortController | null>(null);
+  const runRef = useRef<Run | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   useEffect(() => {
     if (model || !models[0]) return;
@@ -90,18 +95,30 @@ function Playground() {
     } catch (reason) { setError(reason instanceof Error ? reason.message : "Could not read image"); }
   };
 
-  const reset = () => { abortRef.current?.abort(); setMessages([]); setUsage(null); setCreditUsage(null); setError(null); setInput(""); setAttachments([]); };
+  /** Leave the current request. The gateway cancels it, or finishes and charges it, and then its cost is in the usage history. */
+  const leave = () => { runRef.current?.controller.abort(); runRef.current = null; setStreaming(false); setStopped(null); };
+  const stop = () => {
+    const run = runRef.current;
+    if (!run) return;
+    if (cancels && !run.complete) { leave(); setStopped("canceled"); return; }
+    run.stopped = true; setStreaming(false); setStopped("charged");
+  };
+  // Leaving the page leaves its answer too.
+  useEffect(() => () => { runRef.current?.controller.abort(); runRef.current = null; }, []);
+  const reset = () => { leave(); setMessages([]); setUsage(null); setCreditUsage(null); setError(null); setInput(""); setAttachments([]); };
   const canSend = (input.trim().length > 0 || attachments.length > 0) && !!model;
   const submit = async () => {
     if (!canSend || streaming) return;
+    leave();
     const userMessage: ChatMessage = { role: "user", content: input.trim(), ...(attachments.length && { images: attachments }) };
     const outgoing = [...messages, userMessage];
     setMessages([...outgoing, { role: "assistant", content: "" }]);
     setInput(""); setAttachments([]); setError(null); setStreaming(true); setUsage(null); setCreditUsage(null);
-    const controller = new AbortController(); abortRef.current = controller;
+    setCancels(selected?.provider === "vertex");
+    const run: Run = { controller: new AbortController(), complete: false, stopped: false }; runRef.current = run;
     try {
       const response = await fetch(`${env.BASE_URL}/api/playground/chat/completions`, {
-        method: "POST", credentials: "include", signal: controller.signal,
+        method: "POST", credentials: "include", signal: run.controller.signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           model, stream: true, messages: outgoing.map(toApiMessage),
@@ -122,24 +139,25 @@ function Playground() {
         for (const frame of frames) {
           const dataLine = frame.split("\n").find((line) => line.startsWith("data: "));
           if (!dataLine || dataLine === "data: [DONE]") continue;
-          const chunk = JSON.parse(dataLine.slice(6)) as { error?: { message?: string }; choices?: Array<{ delta?: { content?: string; reasoning_content?: string; refusal?: string } }>; usage?: Usage; credit_usage?: CreditUsage };
+          const chunk = JSON.parse(dataLine.slice(6)) as { error?: { message?: string }; choices?: Array<{ delta?: { content?: string; reasoning_content?: string; refusal?: string }; finish_reason?: string | null }>; usage?: Usage; credit_usage?: CreditUsage };
           // A response the upstream cut off ends with an error event instead of [DONE].
           if (chunk.error) throw new Error(chunk.error.message ?? "The response ended before it was complete");
           const text = chunk.choices?.[0]?.delta?.content;
           const reasoning = chunk.choices?.[0]?.delta?.reasoning_content;
           // Why a safety check stopped the response; text before it stays.
           const refusal = chunk.choices?.[0]?.delta?.refusal;
-          if (text || reasoning || refusal) setMessages((current) => current.map((entry, index) => index === current.length - 1 ? { ...entry, content: entry.content + (text ?? ""), reasoning: (entry.reasoning ?? "") + (reasoning ?? ""), refusal: (entry.refusal ?? "") + (refusal ?? "") } : entry));
+          if (runRef.current !== run) return;
+          if (chunk.choices?.[0]?.finish_reason) run.complete = true;
+          if (!run.stopped && (text || reasoning || refusal)) setMessages((current) => current.map((entry, index) => index === current.length - 1 ? { ...entry, content: entry.content + (text ?? ""), reasoning: (entry.reasoning ?? "") + (reasoning ?? ""), refusal: (entry.refusal ?? "") + (refusal ?? "") } : entry));
           if (chunk.usage) setUsage(chunk.usage);
           if (chunk.credit_usage) setCreditUsage(chunk.credit_usage);
         }
       }
     } catch (reason) {
-      if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "Request failed");
+      if (runRef.current === run) setError(reason instanceof Error ? reason.message : "Request failed");
     } finally {
       void queryClient.invalidateQueries({ queryKey: ["getProfile"] });
-      setStreaming(false);
-      abortRef.current = null;
+      if (runRef.current === run) { setStreaming(false); runRef.current = null; }
     }
   };
 
@@ -168,7 +186,7 @@ function Playground() {
         <section className="flex-1 rounded-xl border bg-card overflow-hidden flex flex-col min-h-[520px]">
           <div className="flex-1 overflow-y-auto p-5 md:p-8 space-y-6">
             {!messages.length && <div className="h-full grid place-items-center text-center text-muted-foreground"><div><p className="font-medium text-foreground">Ready to test</p><p className="text-sm">Messages and images stay in this browser tab and are not saved.</p></div></div>}
-            {messages.map((message, index) => <div key={index} className={message.role === "user" ? "ml-auto max-w-[80%] rounded-2xl bg-primary text-primary-foreground px-4 py-3" : "max-w-[90%] prose dark:prose-invert"}>{message.role === "assistant" ? <div>{message.reasoning && <details className="mb-3 rounded-lg border bg-muted/30 p-3 text-sm" open={streaming && index === messages.length - 1}><summary className="cursor-pointer font-medium">Reasoning</summary><div className="mt-2 text-muted-foreground"><MessageResponse>{message.reasoning}</MessageResponse></div></details>}{(message.content || !message.refusal) && <MessageResponse>{message.content || (streaming ? "Thinking..." : "No response")}</MessageResponse>}{message.refusal && <p className="text-sm text-destructive not-first:mt-2">{message.refusal}</p>}</div> : <div className="space-y-2">{message.images?.length ? <div className="flex flex-wrap gap-2">{message.images.map((image) => <img key={image.id} src={image.dataUrl} alt={image.name} className="max-h-40 max-w-full rounded-lg border border-primary-foreground/20 object-contain" />)}</div> : null}{message.content && <p className="whitespace-pre-wrap">{message.content}</p>}</div>}</div>)}
+            {messages.map((message, index) => <div key={index} className={message.role === "user" ? "ml-auto max-w-[80%] rounded-2xl bg-primary text-primary-foreground px-4 py-3" : "max-w-[90%] prose dark:prose-invert"}>{message.role === "assistant" ? <div>{message.reasoning && <details className="mb-3 rounded-lg border bg-muted/30 p-3 text-sm" open={streaming && index === messages.length - 1}><summary className="cursor-pointer font-medium">Reasoning</summary><div className="mt-2 text-muted-foreground"><MessageResponse>{message.reasoning}</MessageResponse></div></details>}{(message.content || !message.refusal) && <MessageResponse>{message.content || (streaming ? "Thinking..." : stopped && index === messages.length - 1 ? "Stopped" : "No response")}</MessageResponse>}{message.refusal && <p className="text-sm text-destructive not-first:mt-2">{message.refusal}</p>}</div> : <div className="space-y-2">{message.images?.length ? <div className="flex flex-wrap gap-2">{message.images.map((image) => <img key={image.id} src={image.dataUrl} alt={image.name} className="max-h-40 max-w-full rounded-lg border border-primary-foreground/20 object-contain" />)}</div> : null}{message.content && <p className="whitespace-pre-wrap">{message.content}</p>}</div>}</div>)}
           </div>
           <div
             className={`border-t p-4 space-y-3 ${dragging ? "bg-primary/5 outline-2 outline-dashed outline-primary -outline-offset-4" : ""}`}
@@ -177,7 +195,9 @@ function Playground() {
             onDrop={(event) => { event.preventDefault(); setDragging(false); void addImages(Array.from(event.dataTransfer.files)); }}
           >
             {error && <p className="text-sm text-destructive">{error}</p>}
-            {(usage || creditUsage) && <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground" aria-live="polite">
+            {(usage || creditUsage || stopped) && <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground" aria-live="polite">
+              {stopped === "canceled" && <span>Stopped. With this model, an incomplete answer costs nothing.</span>}
+              {stopped === "charged" && <span>Stopped. The model finishes this answer anyway, and all of it is charged.{!usage && !error && " Its cost appears here when it's done."}</span>}
               {usage && <span><strong className="font-medium text-foreground">{usage.total_tokens.toLocaleString()}</strong> tokens · {usage.prompt_tokens.toLocaleString()} input · {usage.completion_tokens.toLocaleString()} output</span>}
               {creditUsage && <><span className="hidden sm:inline">·</span><span><strong className="font-medium text-foreground">{formatCredits(creditUsage.credits_charged)}</strong> credits deducted · {formatCredits(creditUsage.balance_after)} remaining{creditUsage.partially_charged ? " (balance exhausted)" : ""}</span></>}
               {usage && !creditUsage && streaming && <span>· Settling credits…</span>}
@@ -191,7 +211,7 @@ function Playground() {
               <Textarea value={input} onChange={(event) => setInput(event.target.value)} placeholder="Send a message to the selected model... (paste or drop images to attach)" className="min-h-20 resize-none"
                 onPaste={(event) => { const files = Array.from(event.clipboardData.files); if (files.some((file) => file.type.startsWith("image/"))) { event.preventDefault(); void addImages(files); } }}
                 onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void submit(); } }} />
-              <Button size="icon" className="h-11 w-11" title={streaming ? "Stop" : "Send"} disabled={streaming ? false : !canSend} onClick={streaming ? () => abortRef.current?.abort() : submit}>{streaming ? <IconPlayerStop /> : <IconSend />}</Button>
+              <Button size="icon" className="h-11 w-11" title={streaming ? cancels ? "Stop (an incomplete answer costs nothing)" : "Stop (the whole answer is still charged)" : "Send"} disabled={streaming ? false : !canSend} onClick={streaming ? stop : submit}>{streaming ? <IconPlayerStop /> : <IconSend />}</Button>
             </div>
           </div>
         </section>

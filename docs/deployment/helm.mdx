@@ -79,6 +79,19 @@ kubectl -n ai-gateway exec -it deployment/ai-gateway-ai-gateway -- aigctl --help
 
 See [Management CLI](/docs/administration/cli). Treat `pods/exec` permission on the namespace as full administrative access to the gateway.
 
+## Rolling updates and running answers
+
+An upgrade replaces the gateway's pods. An old pod takes no new requests, [finishes the answers that are running](/docs/operations/production#shutdown), charges them and ends, usually within minutes. `terminationGracePeriodSeconds` is how long that may take, `3600` by default. Answers that are still running when it's over are lost and can't be charged.
+
+A drain of the pod's node waits for it too. If an hour is too long for that, set a lower value:
+
+```bash
+helm upgrade ai-gateway ai-gateway/ai-gateway --namespace ai-gateway --reset-then-reuse-values \
+  --set terminationGracePeriodSeconds=900
+```
+
+The setting needs chart 0.1.28 or later. Earlier charts have Kubernetes' default of 30 seconds, and their images end all answers at once.
+
 ## Use the bundled TimescaleDB
 
 For a small installation, the chart can deploy its pinned TimescaleDB/PostgreSQL 17 image:

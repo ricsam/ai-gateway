@@ -124,6 +124,7 @@ When a Gemini model with thinking calls a tool, its response carries a *thought 
 
 - Vertex AI reports completion tokens without reasoning tokens. The gateway bills and reports output as completion plus reasoning tokens, so `usage.completion_tokens` includes the thinking, as for Bedrock models.
 - Cached input comes from `prompt_tokens_details.cached_tokens` and is billed at the cache read price. A model without a cache read price bills cached tokens as ordinary input. Vertex AI reports no cache writes.
+- When a client leaves before its answer is complete, the gateway cancels the request, and it costs nothing. An answer from a Bedrock model is finished and charged instead. See [Stopped answers](/docs/credits#stopped-answers).
 - Usage, analytics and credits record Vertex AI models like Bedrock models. The [throughput statistics](/docs/administration/models-and-aws#throughput-and-bedrock-quotas) count them too, but Vertex AI quotas work differently from Bedrock's.
 
 ## Data handling
