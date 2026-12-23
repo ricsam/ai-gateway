@@ -297,11 +297,12 @@ export const creditEventsTable = pgTable("credit_events", {
   index("credit_events_model_time_idx").on(table.model, table.time),
 ]);
 
-// Normal PostgreSQL table used to provide request-level exactly-once settlement.
+// Normal PostgreSQL table that makes the gateway settle each call once.
 // TimescaleDB requires every hypertable unique key to include the partitioning
-// time, so request IDs cannot be made globally unique on credit_events itself.
+// time, so an ID cannot be made globally unique on credit_events itself.
 export const usageRequestReceiptsTable = pgTable("usage_request_receipts", {
-  requestId: text("request_id").primaryKey(),
+  /** The gateway's own ID of the call. Rows from before it had one hold the request ID, which gave the column its name. */
+  settlementId: text("request_id").primaryKey(),
   userId: text("user_id").notNull(),
   requestedAmount: numeric("requested_amount", { precision: 20, scale: 8, mode: "number" }).notNull(),
   status: text("status").notNull().default("pending"),

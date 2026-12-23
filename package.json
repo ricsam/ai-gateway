@@ -17,6 +17,7 @@
     "users:verify-access": "bun scripts/verify-user-access.ts",
     "usage:verify-budget": "bun scripts/verify-usage-budget.ts",
     "ledger:verify": "bun scripts/verify-ledger-usage.ts",
+    "charging:verify": "bun scripts/verify-request-charging.ts",
     "throughput:verify": "bun scripts/verify-throughput.ts",
     "reasoning:verify": "bun scripts/verify-reasoning-replay.ts",
     "reasoning:ab": "bun scripts/reasoning-replay-ab.ts",

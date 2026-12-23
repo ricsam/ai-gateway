@@ -40,6 +40,8 @@ export interface VertexChatParams {
   alias?: RoutingAlias;
   principal: ProxyPrincipal;
   requestId: string;
+  /** The gateway's own ID of the call, to settle it under. */
+  settlementId: string;
   remoteImages?: Map<string, ResolvedImage>;
   signal: AbortSignal;
 }
@@ -106,8 +108,8 @@ async function storeSignatures(principal: ProxyPrincipal, model: Model, signatur
 }
 
 /** Bill a response's usage and return the usage the client gets with its cost. Throws when settlement fails. */
-async function settle(params: { principal: ProxyPrincipal; model: Model; requestId: string; billed: BilledUsage; usage: OpenAIUsage; streaming: boolean }) {
-  const { principal, model, requestId, billed } = params;
+async function settle(params: Pick<VertexChatParams, "principal" | "model" | "requestId" | "settlementId"> & { billed: BilledUsage; usage: OpenAIUsage; streaming: boolean }) {
+  const { principal, model, requestId, settlementId, billed } = params;
   const costs = calculateCostBreakdown({
     inputTokens: billed.inputTokens,
     outputTokens: billed.outputTokens,
@@ -121,6 +123,7 @@ async function settle(params: { principal: ProxyPrincipal; model: Model; request
     amount: costs.total,
     type: principal.credentialType === "session" ? "chat" : "api",
     description: `${params.streaming ? "Streaming chat completion" : "Chat completion"} using ${model.modelId}`,
+    settlementId,
     requestId,
     apiKeyId: principal.credentialType === "api_key" ? principal.credentialId : undefined,
     source: principal.credentialType === "session" ? "playground" : "api",
@@ -227,7 +230,7 @@ async function completeResponse(params: VertexChatParams, raw: unknown): Promise
     result.usage = { ...usage, cost_details: { currency: "USD", status: "unavailable" } };
   } else {
     try {
-      const settled = await settle({ principal, model, requestId, billed, usage, streaming: false });
+      const settled = await settle({ ...params, billed, usage, streaming: false });
       result.usage = settled.usage;
       if (principal.credentialType === "session") result.credit_usage = playgroundCreditUsage(settled.settlement);
     } catch (error) {
@@ -327,7 +330,7 @@ function streamResponse(params: VertexChatParams, response: Response, upstreamAb
       let settledOk = true;
       if (rawUsage) {
         try {
-          const settled = await settle({ principal, model, requestId, billed, usage, streaming: true });
+          const settled = await settle({ ...params, billed, usage, streaming: true });
           send({ id: requestId, object: "chat.completion.chunk", created, model: body.model, choices: [], usage: settled.usage,
             ...(principal.credentialType === "session" && { credit_usage: playgroundCreditUsage(settled.settlement) }) });
         } catch (error) {

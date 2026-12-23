@@ -1,6 +1,6 @@
 import db from "@/db";
 import { userTable, creditEventsTable, usageRequestReceiptsTable } from "./schema";
-import { eq, sql } from "drizzle-orm";
+import { eq, sql, type SQL } from "drizzle-orm";
 import {
   calculateCreditSettlement, creditAdmission, type CreditAdmission, type CreditSettlement,
 } from "./credit-settlement";
@@ -43,11 +43,43 @@ export interface CostBreakdown {
 /** What a response costs that isn't charged, whatever tokens it reports. */
 export const NO_COST: CostBreakdown = { total: 0, inputCost: 0, outputCost: 0, cacheReadCost: 0, cacheWrite5mCost: 0, cacheWrite1hCost: 0 };
 
+/**
+ * The most characters of a request ID that the ledger keeps: its index takes
+ * about 2,700 bytes, and a character of a header is at most 2 bytes.
+ */
+const LEDGER_REQUEST_ID_LENGTH = 1_000;
+
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/**
+ * Add an event to the ledger at `time`, or at the first free microsecond after
+ * it, and return when. The ledger's unique index allows a request ID once per
+ * time, and calls with the same ID can settle in the same millisecond.
+ */
+async function addLedgerEvent(tx: Tx, event: Omit<typeof creditEventsTable.$inferInsert, "time">, time: Date): Promise<SQL> {
+  for (let microseconds = 0; ; microseconds++) {
+    const at = sql`${time}::timestamptz + ${microseconds} * INTERVAL '1 microsecond'`;
+    const [added] = await tx.insert(creditEventsTable).values({ ...event, time: at })
+      .onConflictDoNothing({ target: [creditEventsTable.requestId, creditEventsTable.time] })
+      .returning({ id: creditEventsTable.id });
+    if (added) return at;
+  }
+}
+
+/**
+ * Charge a user for a call and record it in the ledger.
+ *
+ * `settlementId` is the gateway's own ID of the call, created when its request
+ * arrives. A call is settled once: doing it again returns the first settlement.
+ * `requestId` is for tracing only. It can come from the client, so several
+ * calls can have the same one, and each of them is charged.
+ */
 export async function deductCredits(params: {
   userId: string;
   amount: number;
   type: "chat" | "api";
   description: string;
+  settlementId: string;
   requestId?: string;
   apiKeyId?: string;
   source?: "api" | "playground";
@@ -65,25 +97,25 @@ export async function deductCredits(params: {
   cacheWrite1hCost?: number;
 }): Promise<CreditSettlement> {
   if (!Number.isFinite(params.amount) || params.amount < 0) throw new Error("Credit deduction must be finite and non-negative");
-  const requestId = params.requestId ?? crypto.randomUUID();
+  const { settlementId } = params;
 
   return await db.transaction(async (tx) => {
-    // A normal PostgreSQL receipt table provides global request-id uniqueness;
+    // A normal PostgreSQL receipt table provides global settlement-id uniqueness;
     // Timescale hypertable unique constraints must include their time column.
     const [claimed] = await tx.insert(usageRequestReceiptsTable).values({
-      requestId,
+      settlementId,
       userId: params.userId,
       requestedAmount: params.amount,
-    }).onConflictDoNothing().returning({ requestId: usageRequestReceiptsTable.requestId });
+    }).onConflictDoNothing().returning({ settlementId: usageRequestReceiptsTable.settlementId });
 
     if (!claimed) {
       const [existing] = await tx.select().from(usageRequestReceiptsTable)
-        .where(eq(usageRequestReceiptsTable.requestId, requestId)).limit(1).for("update");
+        .where(eq(usageRequestReceiptsTable.settlementId, settlementId)).limit(1).for("update");
       if (!existing || existing.status !== "complete" || existing.creditsCharged === null || existing.balanceAfter === null || existing.partiallyCharged === null) {
-        throw new Error("Usage request settlement is still pending");
+        throw new Error("The call's first settlement is still pending");
       }
       if (existing.userId !== params.userId || Math.abs(existing.requestedAmount - params.amount) > 1e-8) {
-        throw new Error("Usage request ID was already used for a different settlement");
+        throw new Error("The call was already settled for another amount or user");
       }
       return {
         actualCost: existing.requestedAmount,
@@ -118,11 +150,10 @@ export async function deductCredits(params: {
 
     await tx.update(userTable).set({ creditBalance: settlement.balanceAfter }).where(eq(userTable.id, params.userId));
 
-    await tx.insert(creditEventsTable).values({
+    const recordedAt = await addLedgerEvent(tx, {
       id: eventId,
-      time: eventTime,
       userId: params.userId,
-      requestId,
+      requestId: (params.requestId ?? settlementId).slice(0, LEDGER_REQUEST_ID_LENGTH),
       apiKeyId: params.apiKeyId,
       source: params.source ?? (params.type === "chat" ? "playground" : "api"),
       creditsConsumed: settlement.creditsCharged,
@@ -140,7 +171,7 @@ export async function deductCredits(params: {
       cacheReadCost: params.cacheReadCost ?? 0,
       cacheWrite5mCost: params.cacheWrite5mCost ?? 0,
       cacheWrite1hCost: params.cacheWrite1hCost ?? 0,
-    });
+    }, eventTime);
 
     await tx.update(usageRequestReceiptsTable).set({
       status: "complete",
@@ -148,9 +179,9 @@ export async function deductCredits(params: {
       balanceAfter: settlement.balanceAfter,
       partiallyCharged: settlement.partiallyCharged,
       eventId,
-      eventTime,
+      eventTime: recordedAt,
       completedAt: new Date(),
-    }).where(eq(usageRequestReceiptsTable.requestId, requestId));
+    }).where(eq(usageRequestReceiptsTable.settlementId, settlementId));
 
     return settlement;
   });

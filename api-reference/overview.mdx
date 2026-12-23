@@ -1,6 +1,6 @@
 ---
 title: "API reference overview"
-description: "Base URLs, authentication, formats, idempotent settlement, and error conventions."
+description: "Base URLs, authentication, request IDs, formats, accounting, and error conventions."
 ---
 
 The public API supports OpenAI-compatible Chat Completions, model discovery, self-scoped credit and usage lookup, a LiteLLM-compatible daily activity report, and lower-level Bedrock request shapes.
@@ -44,7 +44,7 @@ Mapped app tiers inherit that policy. On native Bedrock endpoints, client-mode a
 
 ## Request IDs
 
-Inference endpoints accept `X-Request-ID`. Use a stable value for a retried logical request to make credit settlement exactly-once. Responses from native compatibility endpoints return the effective request ID in the same header.
+Inference endpoints accept an ID of your own in `X-Request-ID`, for tracing. Chat Completions return it as the completion's `id`, native compatibility endpoints in the same header. It has no effect on charging: every request is charged for its own usage, so a retry is charged as another request, also with the same ID. See [Request IDs](/docs/credits#request-ids).
 
 ## Formats
 
@@ -105,7 +105,7 @@ For streaming, an early token-only usage chunk may be followed by a final `choic
 
 Legacy top-level `cache_read_input_tokens` and `cache_creation_input_tokens` remain. All cache counts are already included in prompt totals; do not add them again. Separate reasoning-token counts are not supplied. Absent provider token metadata retains legacy zero token totals but has cost status `unavailable`.
 
-Completion `id` is the effective request ID. Clients can associate it with their own conversations; the gateway has no conversation coupling. `/v1/usage` is an account-wide monthly aggregate, **not** a request/conversation cost source. This implementation adds no pricing endpoint and no request-usage lookup endpoint; clients must persist accounting received with completions.
+Completion `id` is the effective request ID. Requests with the same `X-Request-ID` have the same `id` but are charged separately, so send a new ID with every request if you store accounting by `id`. Clients can associate it with their own conversations; the gateway has no conversation coupling. `/v1/usage` is an account-wide monthly aggregate, **not** a request/conversation cost source. This implementation adds no pricing endpoint and no request-usage lookup endpoint; clients must persist accounting received with completions.
 
 ## Errors
 
