@@ -15,7 +15,7 @@ helm search repo ai-gateway/ai-gateway
 The chart pins the public multi-platform image containing this release's application changes:
 
 ```text
-ghcr.io/ricsam/ai-gateway:sha-0810651122933b68e927328b95c9931c3ff8e3b2
+ghcr.io/ricsam/ai-gateway:sha-7c2905ce01071921a9d063e6d77a6c244e9495f9
 ```
 
 Every image publish creates an immutable `sha-<full-commit-sha>` tag. Git tags pushed directly to GitHub are published with the same name. Override `image.tag` only to select another build; chart `appVersion` identifies its default application build.
@@ -43,6 +43,13 @@ kubectl -n ai-gateway exec -it deploy/ai-gateway-ai-gateway -- aigctl setup init
 ```
 
 Inside the container aigctl uses the pod's own database access, so anyone allowed to exec into the gateway's pods can administer it. See [Management CLI](https://github.com/ricsam/ai-gateway/blob/main/docs/administration/cli.mdx).
+
+## Upgrading to 0.1.29
+
+This release adds no database migration and no settings; upgrading from 0.1.25 or later needs no special steps. From 0.1.22 through 0.1.24, the pre-upgrade migration Job also applies the 0.1.25 migration `0010_self_healing_credit_aggregates`, and from 0.1.19 through 0.1.21 the 0.1.22 migration `0009_vertex_ai` too, both described below, and the notes for earlier releases still apply.
+
+- **Users whose email was never verified can sign in through OIDC again.** With **Link existing users by email** on, the first sign-in of such a user has failed with `account_not_linked` since 0.1.19, which moved to Better Auth 1.7. That affected users imported into the database, which get `email_verified = false`, and users created through a provider that sends no `email_verified` claim, such as Microsoft Entra ID. Now they are linked on their first sign-in. If you worked around it with `UPDATE "user" SET email_verified = true`, that is no longer needed.
+- **Check the emails before you turn the option on.** The email match alone decides which account a sign-in reaches, so make sure that each existing user's email belongs to that person. Nothing changes where the option is off or more than one OIDC provider is enabled: nobody is linked by email there. See [Authentication](https://github.com/ricsam/ai-gateway/blob/main/docs/administration/authentication.mdx).
 
 ## Upgrading to 0.1.28
 
