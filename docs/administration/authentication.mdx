@@ -82,6 +82,8 @@ When automatic provisioning creates a user, administrators still control system 
 
 For a controlled identity migration, **Link existing users by email** allows the sole enabled OIDC provider to attach an existing account on first sign-in when the normalized emails match exactly. Enable this only for a provider tenant that controls and verifies those addresses. The first successful match stores the immutable provider subject, and later sign-ins use that subject instead of email. The option fails closed when more than one OIDC provider is enabled.
 
+An existing account is linked whether or not AI Gateway has verified its email, so users imported into the database and users created through a provider that sends no `email_verified` claim, such as Microsoft Entra ID, are linked too. The email match alone decides which account a sign-in reaches: before turning the option on, check that each existing user's email belongs to that person.
+
 ### Existing-user migration
 
 1. Back up the database and its matching `SETTINGS_ENCRYPTION_KEY`.
