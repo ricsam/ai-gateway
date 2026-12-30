@@ -15,7 +15,7 @@ helm search repo ai-gateway/ai-gateway
 The chart pins the public multi-platform image containing this release's application changes:
 
 ```text
-ghcr.io/ricsam/ai-gateway:sha-7c2905ce01071921a9d063e6d77a6c244e9495f9
+ghcr.io/ricsam/ai-gateway:sha-739a72c5f503e3fa81e7d8d4f59be8ce0b280e83
 ```
 
 Every image publish creates an immutable `sha-<full-commit-sha>` tag. Git tags pushed directly to GitHub are published with the same name. Override `image.tag` only to select another build; chart `appVersion` identifies its default application build.
@@ -43,6 +43,16 @@ kubectl -n ai-gateway exec -it deploy/ai-gateway-ai-gateway -- aigctl setup init
 ```
 
 Inside the container aigctl uses the pod's own database access, so anyone allowed to exec into the gateway's pods can administer it. See [Management CLI](https://github.com/ricsam/ai-gateway/blob/main/docs/administration/cli.mdx).
+
+## Upgrading to 0.1.30
+
+This release adds no database migration and no settings; upgrading from 0.1.25 or later needs no special steps. From 0.1.22 through 0.1.24, the pre-upgrade migration Job also applies the 0.1.25 migration `0010_self_healing_credit_aggregates`, and from 0.1.19 through 0.1.21 the 0.1.22 migration `0009_vertex_ai` too, both described below, and the notes for earlier releases still apply.
+
+- **`tool_choice: "none"` works in conversations with tool calls.** On Bedrock models, such a Chat Completion failed with `400` and `The toolConfig field must be defined when using toolUse and toolResult content blocks.` Clients send it when they need an answer in text, for example to compact a long conversation into a summary. Now Claude (Claude 4 and later) gets the conversation's tools and is told not to call one. It can read the prompt cache that the conversation's other requests wrote, and gets its earlier reasoning back. See [Answers without a tool call](https://github.com/ricsam/ai-gateway/blob/main/docs/tool-calling.mdx#answers-without-a-tool-call).
+- **Conversations with tool calls work without `tools`.** They failed with the same error. The gateway now defines the called tools by their names, and Claude can't call them.
+- **`none` counts the tools as input on Claude.** Until now, the gateway left the tools out of every request with `none`. Claude now gets them in a conversation without tool calls too, so that such a request can read the same prompt cache.
+- **Other Bedrock models can still call a tool** in a conversation with tool calls: Bedrock requires the definitions there, and has no setting that forbids calls. In a conversation without tool calls, `none` leaves the tools out as before. Gemini on Vertex AI and the native Bedrock endpoints are unchanged.
+- **Functions without `parameters`** get an empty schema, because Bedrock requires one.
 
 ## Upgrading to 0.1.29
 
