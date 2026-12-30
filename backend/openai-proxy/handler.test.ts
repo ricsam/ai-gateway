@@ -25,6 +25,14 @@ let userId = "user-1234567890";
 /** Bedrock rejects a request (when sent, or as the stream's first event) if this returns an error. */
 let rejectRequest: ((input: ConverseCommandInput) => Error | undefined) | undefined;
 let rejectInStream = false;
+/** Bedrock's own rules about tools, which every Converse request in these tests must keep. */
+function brokenToolRule({ modelId, messages, toolConfig, additionalModelRequestFields: fields }: ConverseCommandInput): Error | undefined {
+  const called = messages?.some(({ content }) => content?.some((block) => block.toolUse || block.toolResult));
+  const message = called && !toolConfig ? "The toolConfig field must be defined when using toolUse and toolResult content blocks."
+    : /nova|gpt-oss/.test(modelId!) && JSON.stringify(fields ?? {}).includes("tool_choice") ? "Malformed input request: #: extraneous key [tool_choice] is not permitted, please reformat your input and try again."
+    : undefined;
+  return message ? Object.assign(new Error(message), { name: "ValidationException" }) : undefined;
+}
 /** Thrown by the stream after its events, as a broken connection or an upstream exception event is. */
 let streamFailure: unknown;
 /** Awaited before a provider answers, and before each event of a stream. */
@@ -102,7 +110,7 @@ mock.module("../bedrock", () => ({
       if (command instanceof InvokeModelWithResponseStreamCommand) {
         return { body: paced(invokeEvents.map((event) => ({ chunk: { bytes: new TextEncoder().encode(JSON.stringify(event)) } })), streamFailure) };
       }
-      const rejection = rejectRequest?.(command.input);
+      const rejection = rejectRequest?.(command.input) ?? brokenToolRule(command.input);
       if (rejection && !(streaming && rejectInStream)) throw rejection;
       if (!streaming) return converseOutput;
       return { stream: rejection ? paced([], rejection) : paced(streamEvents, streamFailure) };
@@ -165,6 +173,33 @@ function call(body: unknown) {
     headers: { "content-type": "application/json", authorization: "Bearer aig_test" },
     body: JSON.stringify(body),
   }));
+}
+
+/**
+ * What Converse and ConverseStream answer for the same response. Each returns the requested
+ * fields as Claude's own response has them: at the top, or in the `delta` of its last event.
+ */
+function bedrockAnswers(content: ContentBlock[], stopReason: string, stopDetails?: unknown, outputTokens = 3): void {
+  const usage = { inputTokens: 12, outputTokens, totalTokens: 12 + outputTokens };
+  converseOutput = {
+    output: { message: { role: "assistant", content } }, stopReason, usage,
+    ...(stopDetails !== undefined && { additionalModelResponseFields: { stop_details: stopDetails } }),
+  };
+  streamEvents = [
+    { messageStart: { role: "assistant" } },
+    ...content.flatMap((block, contentBlockIndex): unknown[] => {
+      const delta = (value: unknown) => ({ contentBlockDelta: { contentBlockIndex, delta: value } });
+      const { toolUse, reasoningContent, text } = block;
+      const events = toolUse
+        ? [{ contentBlockStart: { contentBlockIndex, start: { toolUse: { toolUseId: toolUse.toolUseId, name: toolUse.name } } } }, delta({ toolUse: { input: JSON.stringify(toolUse.input) } })]
+        : reasoningContent
+          ? [delta({ reasoningContent: { text: reasoningContent.reasoningText!.text } }), delta({ reasoningContent: { signature: reasoningContent.reasoningText!.signature } })]
+          : [delta({ text })];
+      return [...events, { contentBlockStop: { contentBlockIndex } }];
+    }),
+    { messageStop: { stopReason, ...(stopDetails !== undefined && { additionalModelResponseFields: { delta: { stop_details: stopDetails } } }) } },
+    { metadata: { usage } },
+  ];
 }
 
 beforeEach(() => {
@@ -1158,6 +1193,148 @@ describe("reasoning replay through the OpenAI-compatible handler", () => {
   });
 });
 
+describe("requests in which the model must not call a tool", () => {
+  const OPUS_55 = "eu.anthropic.claude-opus-5-5";
+  const NONE = { tool_choice: { type: "none" } };
+  const TOOLS = [{ type: "function", function: { name: "weather", description: "Get weather", parameters: { type: "object", properties: { city: { type: "string" } } } } }];
+  const QUESTION = { role: "user", content: "How is the weather in Oslo and in Lund?" };
+  const SUMMARIZE = { role: "user", content: "Summarize this conversation." };
+  const CITIES = ["Oslo", "Lund", "Rome", "Bern"];
+
+  /** Claude's answer to the latest request: a thought, unless thinking is off, and a tool call while it may call one. */
+  function claude(): void {
+    const n = sent.length;
+    const { toolConfig, additionalModelRequestFields } = sent.at(-1)!.input;
+    const fields = (additionalModelRequestFields ?? {}) as { thinking?: { type: string }; tool_choice?: unknown };
+    const mayCall = toolConfig !== undefined && fields.tool_choice === undefined;
+    bedrockAnswers([
+      ...(fields.thinking?.type === "adaptive" ? [{ reasoningContent: { reasoningText: { text: `Thought ${n}.`, signature: `sig-${n}` } } }] : []),
+      mayCall ? { toolUse: { toolUseId: `tooluse_${n}`, name: "weather", input: { city: CITIES[n]! } } } : { text: `Answer ${n}.` },
+    ], mayCall ? "tool_use" : "end_turn");
+  }
+  /** What a client sends back after the tool call in the answer to request `n`. */
+  const toolTurn = (n: number) => [
+    { role: "assistant", content: null, tool_calls: [{ id: `tooluse_${n}`, type: "function", function: { name: "weather", arguments: JSON.stringify({ city: CITIES[n] }) } }] },
+    { role: "tool", tool_call_id: `tooluse_${n}`, content: "Rain" },
+  ];
+
+  /** An answer as its client puts it together. */
+  async function ask(body: Record<string, unknown>) {
+    const response = await call(body);
+    const text = await response.text();
+    expect(response.status).toBe(200);
+    const choices: Array<{ delta?: Part; message?: Part; finish_reason: string | null }> = body.stream
+      ? text.split("\n\n").filter((frame) => frame.startsWith("data: {")).flatMap((frame) => JSON.parse(frame.slice(6)).choices)
+      : JSON.parse(text).choices;
+    const parts = choices.map(({ delta, message }) => (delta ?? message)!);
+    return { text: parts.map((part) => part.content ?? "").join(""), toolCalls: parts.some((part) => part.tool_calls), finish: choices.at(-1)!.finish_reason };
+  }
+  type Part = { content?: string | null; tool_calls?: unknown[] };
+  const answer = (n: number) => ({ text: `Answer ${n}.`, toolCalls: false, finish: "stop" });
+  const signatures = (input: ConverseCommandInput) => (input.messages ?? []).flatMap(({ content }) => (content ?? []).flatMap((block) => block.reasoningContent?.reasoningText?.signature ?? []));
+
+  beforeEach(() => {
+    modelRow = model({ modelId: OPUS_55, managedCache: true });
+    beforeAnswer = async () => claude();
+  });
+
+  for (const stream of [false, true]) for (const route of ["direct model", "client alias", "pinned alias"] as const) for (const thinking of [true, false]) {
+    test(`Claude gets a normal step's request and can't call its tools (${route}, stream=${stream}, thinking=${thinking})`, async () => {
+      // Opus 5.5 always thinks. Opus 5 can be told not to.
+      modelRow = model({ modelId: thinking ? OPUS_55 : "eu.anthropic.claude-opus-5", managedCache: true });
+      aliases = [{ id: "alias-1", modelId: "alias", name: "Alias", description: null, upstreamModelId: "model-1", thinking, effort: thinking ? "high" : null,
+        reasoningSource: route === "pinned alias" ? "alias" : "client", enabled: true, createdAt: new Date(0) }];
+      const options = { model: route === "direct model" ? modelRow.modelId : "alias", ...(route !== "pinned alias" && { reasoning_effort: thinking ? "high" : "none" }), stream, tools: TOOLS };
+      const messages: unknown[] = [{ role: "system", content: "Be brief." }, QUESTION];
+      for (const n of [1, 2]) {
+        expect(await ask({ ...options, messages })).toMatchObject({ toolCalls: true, finish: "tool_calls" });
+        messages.push(...toolTurn(n));
+      }
+      messages.push(SUMMARIZE);
+      expect(await ask({ ...options, messages })).toMatchObject({ toolCalls: true, finish: "tool_calls" });
+      expect(await ask({ ...options, messages, tool_choice: "none" })).toEqual(answer(4));
+
+      // All but the extra field is the same, so the request reads the prompt cache that the steps before it wrote.
+      const [step, none] = sent.slice(-2).map(({ input }) => input) as [ConverseCommandInput, ConverseCommandInput];
+      expect(none).toEqual({ ...step, additionalModelRequestFields: { ...(step.additionalModelRequestFields as object), ...NONE } });
+      expect(none.toolConfig!.tools!.at(-1)).toEqual({ cachePoint: { type: "default", ttl: "1h" } });
+      expect(none.messages!.at(-1)!.content!.at(-1)).toEqual({ cachePoint: { type: "default", ttl: "5m" } });
+      expect(signatures(none)).toEqual(thinking ? ["sig-1", "sig-2"] : []);
+    });
+  }
+
+  for (const [stream, where] of [[false, "send"], [true, "send"], [true, "stream"]] as const) {
+    test(`the retry without replayed reasoning can't call a tool either (stream=${stream}, ${where})`, async () => {
+      const options = { model: OPUS_55, reasoning_effort: "high", stream, tools: TOOLS };
+      await ask({ ...options, messages: [QUESTION] });
+      rejectRequest = (input) => signatures(input).length > 0 ? Object.assign(new Error("Invalid `signature` in `thinking` block"), { name: "ValidationException" }) : undefined;
+      rejectInStream = where === "stream";
+      expect(await ask({ ...options, messages: [QUESTION, ...toolTurn(1), SUMMARIZE], tool_choice: "none" })).toEqual(answer(3));
+      const [rejected, retry] = sent.slice(-2).map(({ input }) => input) as [ConverseCommandInput, ConverseCommandInput];
+      expect([signatures(rejected), signatures(retry)]).toEqual([["sig-1"], []]);
+      expect(retry.toolConfig).toEqual(rejected.toolConfig);
+      expect(retry.additionalModelRequestFields).toEqual({ thinking: { type: "adaptive", display: "summarized" }, output_config: { effort: "high" }, ...NONE });
+    });
+  }
+
+  test("the conversation's next step has the reasoning of the answer without a tool call too", async () => {
+    const options = { model: OPUS_55, reasoning_effort: "high", tools: TOOLS };
+    await ask({ ...options, messages: [QUESTION] });
+    const messages = [QUESTION, ...toolTurn(1), SUMMARIZE];
+    expect(await ask({ ...options, messages, tool_choice: "none" })).toEqual(answer(2));
+    await ask({ ...options, messages: [...messages, { role: "assistant", content: "Answer 2." }, { role: "user", content: "And in Rome?" }] });
+    expect(signatures(sent[2]!.input)).toEqual(["sig-1", "sig-2"]);
+  });
+
+  for (const stream of [false, true]) {
+    test(`Claude answers a conversation with tool calls that comes without tools (stream=${stream})`, async () => {
+      for (const tool_choice of [undefined, "none"]) {
+        expect(await ask({ model: OPUS_55, stream, messages: [QUESTION, ...toolTurn(1), SUMMARIZE], tool_choice })).toEqual(answer(sent.length));
+        expect(sent.at(-1)!.input).toMatchObject({
+          toolConfig: { tools: [{ toolSpec: { name: "weather", inputSchema: { json: { type: "object", properties: {} } } } }, { cachePoint: {} }] },
+          additionalModelRequestFields: NONE,
+        });
+      }
+    });
+  }
+
+  const HIDDEN = "arn:aws:bedrock:eu-west-1:123456789012:application-inference-profile/abc123";
+  for (const { modelId, reasoningMode, claude4 } of [
+    { modelId: "anthropic.claude-sonnet-4-5-20250929-v1:0", reasoningMode: "auto", claude4: true },
+    { modelId: HIDDEN, reasoningMode: "anthropic_adaptive", claude4: true },
+    { modelId: HIDDEN, reasoningMode: "auto", claude4: false },
+    { modelId: "anthropic.claude-3-7-sonnet-20250219-v1:0", reasoningMode: "auto", claude4: false },
+    { modelId: "us.amazon.nova-2-lite-v1:0", reasoningMode: "auto", claude4: false },
+    { modelId: "openai.gpt-oss-120b-1:0", reasoningMode: "auto", claude4: false },
+  ]) {
+    test(`${modelId} (${reasoningMode}) ${claude4 ? "gets Claude's own none" : "gets its tools only where Bedrock requires them"}`, async () => {
+      modelRow = model({ modelId, reasoningMode });
+      const options = { model: modelId, reasoning_effort: "low", tools: TOOLS, tool_choice: "none" };
+      const field = () => (sent.at(-1)!.input.additionalModelRequestFields as { tool_choice?: unknown }).tool_choice;
+      await ask({ ...options, messages: [QUESTION, ...toolTurn(1), SUMMARIZE] });
+      expect(sent.at(-1)!.input.toolConfig).toEqual({ tools: [{ toolSpec: { name: "weather", description: "Get weather", inputSchema: { json: TOOLS[0]!.function.parameters } } }] });
+      expect(field()).toEqual(claude4 ? { type: "none" } : undefined);
+      await ask({ ...options, messages: [QUESTION] });
+      expect(sent.at(-1)!.input.toolConfig === undefined).toBe(!claude4);
+      expect(field()).toEqual(claude4 ? { type: "none" } : undefined);
+    });
+  }
+
+  test("Gemini and the native endpoints get the request as it is", async () => {
+    const native = { modelId: OPUS_55, messages: [{ role: "user", content: [{ text: "Hi" }] }], toolConfig: { tools: [{ toolSpec: { name: "weather", inputSchema: { json: {} } } }] }, additionalModelRequestFields: NONE };
+    modelRow = model({ modelId: OPUS_55 });
+    const response = await handleBedrockProxy(new Request("https://gateway.test/api/gateway/bedrock/converse", { method: "POST", body: JSON.stringify(native) }), "converse");
+    expect(response.status).toBe(200);
+    expect(sent.at(-1)!.input as unknown).toEqual(native);
+
+    modelRow = model({ modelId: "google/gemini-4-neon", provider: "vertex" });
+    beforeAnswer = undefined;
+    vertexAnswer = { choices: [{ index: 0, message: { role: "assistant", content: "Rain." }, finish_reason: "stop" }], usage: {} };
+    expect((await ask({ model: "google/gemini-4-neon", messages: [QUESTION, ...toolTurn(1), SUMMARIZE], tools: TOOLS, tool_choice: "none" })).text).toBe("Rain.");
+    expect(vertexRequests.at(-1)).toMatchObject({ tools: TOOLS, tool_choice: "none" });
+  });
+});
+
 describe("lost upstream connections", () => {
   const MODEL = "global.anthropic.claude-opus-4-7";
   const ADDRESS = "10.103.57.41:8080";
@@ -1405,33 +1582,6 @@ describe("safety refusals", () => {
   });
   afterEach(() => { for (const spy of spies) spy.mockRestore(); });
 
-  /**
-   * What Converse and ConverseStream answer for the same response. Each returns the requested
-   * fields as Claude's own response has them: at the top, or in the `delta` of its last event.
-   */
-  function bedrockAnswers(content: ContentBlock[], stopReason: string, stopDetails?: unknown, outputTokens = 3): void {
-    const usage = { inputTokens: 12, outputTokens, totalTokens: 12 + outputTokens };
-    converseOutput = {
-      output: { message: { role: "assistant", content } }, stopReason, usage,
-      ...(stopDetails !== undefined && { additionalModelResponseFields: { stop_details: stopDetails } }),
-    };
-    streamEvents = [
-      { messageStart: { role: "assistant" } },
-      ...content.flatMap((block, contentBlockIndex): unknown[] => {
-        const delta = (value: unknown) => ({ contentBlockDelta: { contentBlockIndex, delta: value } });
-        const { toolUse, reasoningContent, text } = block;
-        const events = toolUse
-          ? [{ contentBlockStart: { contentBlockIndex, start: { toolUse: { toolUseId: toolUse.toolUseId, name: toolUse.name } } } }, delta({ toolUse: { input: JSON.stringify(toolUse.input) } })]
-          : reasoningContent
-            ? [delta({ reasoningContent: { text: reasoningContent.reasoningText!.text } }), delta({ reasoningContent: { signature: reasoningContent.reasoningText!.signature } })]
-            : [delta({ text })];
-        return [...events, { contentBlockStop: { contentBlockIndex } }];
-      }),
-      { messageStop: { stopReason, ...(stopDetails !== undefined && { additionalModelResponseFields: { delta: { stop_details: stopDetails } } }) } },
-      { metadata: { usage } },
-    ];
-  }
-
   /** A stream's events, without the ID, time and model they share, and whether it ended with [DONE]. */
   async function read(response: Response) {
     expect(response.status).toBe(200);
@@ -1497,7 +1647,7 @@ describe("safety refusals", () => {
   for (const stream of [false, true]) {
     test(`the reasoning of a refused response is neither stored nor sent back (stream=${stream})`, async () => {
       const ask = async (messages: unknown[]) => {
-        const response = await call({ model: OPUS_55, stream, reasoning_effort: "high", messages });
+        const response = await call({ model: OPUS_55, stream, reasoning_effort: "high", tools: [{ type: "function", function: { name: "weather" } }], messages });
         expect(response.status).toBe(200);
         return response.text();
       };

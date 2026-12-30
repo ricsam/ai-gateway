@@ -91,6 +91,19 @@ export function parseClaudeModel(modelId: string): ClaudeModel | null {
   return null;
 }
 
+/** What tells whether a Bedrock model is Claude: its ID, or its configured reasoning control when the ID hides the model. */
+export type ModelIdentity = { modelId: string; reasoningMode: string | null };
+
+/**
+ * Whether the model is Claude 4 or later. An ID that hides the model, such as an application inference profile's ARN,
+ * counts when the model is configured with one of Claude's reasoning controls.
+ */
+export function isClaude4OrLater(model: ModelIdentity): boolean {
+  const claude = parseClaudeModel(model.modelId);
+  if (claude) return claude.major === null || claude.major >= 4;
+  return detectReasoningProfile(model.modelId) === null && (model.reasoningMode?.startsWith("anthropic_") ?? false);
+}
+
 function adaptive(label: string, efforts: readonly EffortLevel[], options: Pick<ReasoningProfile, "thinkingOff" | "summarizedDisplay" | "thinkingOptional" | "preservedThinking"> = {}): ReasoningProfile {
   return { style: "anthropic_adaptive", efforts, label, detected: true, ...options };
 }

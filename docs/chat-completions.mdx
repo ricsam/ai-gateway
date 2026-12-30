@@ -262,7 +262,7 @@ Claude's thinking is only useful in later turns if its thinking blocks go back t
 This happens automatically for Claude models when thinking is on (any `reasoning_effort` other than `none`, a model default effort, or an alias that pins thinking). Clients don't change anything, but replay only works when they keep the conversation append-only:
 
 - Send each assistant message back as you received it: the same `content` text and the same `tool_calls` (IDs, names and arguments). The gateway finds a response by its first tool call ID, or by its text when it has no tool calls.
-- Keep the system prompt, developer messages and `tools` the same for the whole conversation. All `system` and `developer` messages become Bedrock's system prompt, so adding one later in the conversation changes it.
+- Keep the system prompt, developer messages and `tools` the same for the whole conversation. All `system` and `developer` messages become Bedrock's system prompt, so adding one later in the conversation changes it. For a request that must not call a tool, such as a summary, keep `tools` too and set [`tool_choice` to `none`](/docs/tool-calling#answers-without-a-tool-call).
 - Don't edit, reorder or remove earlier messages or tool results.
 
 Claude ties each thinking block to everything before it, so the gateway sends a block back only while that conversation is unchanged, and only in an unbroken run from the newest turn backwards. A change, or a turn whose reasoning is no longer stored, means the reasoning before it is left out; reasoning produced after it is used again. Changing the effort level, `max_tokens`, `tool_choice` or the managed cache points does not affect it; a request with thinking off sends no reasoning back.

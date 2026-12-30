@@ -320,8 +320,8 @@
             "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", null],
             "description": "Reasoning effort for models with reasoning enabled. Mapped to Claude adaptive thinking and output_config.effort, Claude thinking budgets, Nova 2 reasoningConfig, or gpt-oss reasoning_effort. Unsupported levels are clamped to the nearest supported level; omitted values use the model's configured default."
           },
-          "tools": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
-          "tool_choice": { "description": "auto, required, none, or a named function", "oneOf": [{ "type": "string", "enum": ["auto", "required", "none"] }, { "type": "object", "additionalProperties": true }] },
+          "tools": { "type": "array", "description": "May be left out of a conversation that has tool calls, which then behaves like tool_choice none", "items": { "type": "object", "additionalProperties": true } },
+          "tool_choice": { "description": "auto, required, none, or a named function. With none, the model answers without calling a tool; keep sending the conversation's tools. Bedrock models other than Claude may still call one in a conversation that already has tool calls.", "oneOf": [{ "type": "string", "enum": ["auto", "required", "none"] }, { "type": "object", "additionalProperties": true }] },
           "n": { "const": 1 }
         }
       },

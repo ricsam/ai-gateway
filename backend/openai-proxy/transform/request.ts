@@ -6,8 +6,8 @@ import type {
   ContentBlock,
   Message,
   SystemContentBlock,
-  ToolConfiguration,
   Tool,
+  ToolChoice,
   ToolInputSchema,
   ToolResultContentBlock,
 } from "@aws-sdk/client-bedrock-runtime";
@@ -15,9 +15,9 @@ import { decodeImageDataUrl, ImageInputError, imageUrlKind, type ResolvedImage }
 import type {
   OpenAIAssistantMessage,
   OpenAIChatCompletionRequest,
+  OpenAIFunctionDefinition,
   OpenAIMessage,
   OpenAIContentPart,
-  OpenAITool,
   OpenAIToolChoice,
   OpenAIToolMessage,
 } from "./types";
@@ -25,6 +25,8 @@ import type {
 export interface TransformRequestOptions {
   /** Downloaded images for http(s) `image_url` URLs, keyed by URL. */
   remoteImages?: ReadonlyMap<string, ResolvedImage>;
+  /** Whether the model takes Claude's own `tool_choice`, which can forbid tool calls (see buildTools). */
+  claudeToolChoice?: boolean;
 }
 
 /**
@@ -40,15 +42,12 @@ export function transformRequest(body: OpenAIChatCompletionRequest, options: Tra
   // Build inference config
   const inferenceConfig = buildInferenceConfig(body);
   
-  // Build tool config
-  const toolConfig = buildToolConfig(body.tools, body.tool_choice);
-  
   return {
     modelId: body.model,
     messages,
     ...(systemBlocks.length > 0 && { system: systemBlocks }),
     ...(Object.keys(inferenceConfig).length > 0 && { inferenceConfig }),
-    ...(toolConfig && { toolConfig }),
+    ...buildTools(body, messages, options.claudeToolChoice === true),
   };
 }
 
@@ -353,49 +352,50 @@ function buildInferenceConfig(body: OpenAIChatCompletionRequest): {
 }
 
 /**
- * Build tool configuration from OpenAI tools and tool_choice
+ * Build the tools, and the choice between them, from OpenAI tools and tool_choice.
+ *
+ * Bedrock refuses a conversation with tool calls that comes without tool
+ * definitions, even if the model must not call a tool: because of `none`, or
+ * because the client sends no tools, for which `none` is OpenAI's default.
+ * Converse's toolChoice has no `none`, but Claude's own `tool_choice` has, and
+ * goes with the tools. They stay as the client sent them, so the request starts
+ * like the conversation's others and gets Claude's earlier reasoning back. It
+ * also reads their whole prompt cache, as measured on Claude Haiku, Sonnet and
+ * Opus 5.5, although Anthropic documents that a changed tool_choice misses the
+ * cached messages. When the client sends no tools, the called ones are defined
+ * by their names.
+ *
+ * The field is Claude's alone. Other models get tools only where Bedrock requires
+ * them, and may then call one in spite of `none`.
  */
-function buildToolConfig(
-  tools: OpenAITool[] | undefined,
-  toolChoice: OpenAIToolChoice | undefined
-): ToolConfiguration | undefined {
-  // If tool_choice is "none", omit entire toolConfig
-  if (toolChoice === "none") {
-    return undefined;
+function buildTools(
+  body: OpenAIChatCompletionRequest,
+  messages: Message[],
+  claudeToolChoice: boolean,
+): Pick<ConverseCommandInput, "toolConfig" | "additionalModelRequestFields"> {
+  const offered = (body.tools ?? []).map((tool) => tool.function);
+  if (offered.length > 0 && body.tool_choice !== "none") {
+    const toolChoice = converseToolChoice(body.tool_choice);
+    return { toolConfig: { tools: offered.map(toolDefinition), ...(toolChoice && { toolChoice }) } };
   }
-  
-  // If no tools, return undefined
-  if (!tools || tools.length === 0) {
-    return undefined;
+
+  // The model must not call a tool.
+  const called = [...new Set(messages.flatMap(({ content }) => content ?? []).flatMap((block) => block.toolUse?.name ?? []))];
+  const functions = offered.length > 0 ? offered : called.map((name) => ({ name }));
+  if (claudeToolChoice && functions.length > 0) {
+    return { toolConfig: { tools: functions.map(toolDefinition) }, additionalModelRequestFields: { tool_choice: { type: "none" } } };
   }
-  
-  // Transform tools to Bedrock format
-  const bedrockTools: Tool[] = tools.map((tool) => ({
-    toolSpec: {
-      name: tool.function.name,
-      description: tool.function.description,
-      inputSchema: tool.function.parameters 
-        ? { json: tool.function.parameters } as ToolInputSchema
-        : undefined,
-    },
-  }));
-  
-  // Build tool choice
-  let bedrockToolChoice: ToolConfiguration["toolChoice"];
-  
-  if (toolChoice === "auto" || toolChoice === undefined) {
-    // Auto: let the model decide - omit toolChoice (uses default behavior)
-    bedrockToolChoice = undefined;
-  } else if (toolChoice === "required") {
-    // Required: model must use a tool
-    bedrockToolChoice = { any: {} };
-  } else if (typeof toolChoice === "object" && toolChoice.type === "function") {
-    // Specific function
-    bedrockToolChoice = { tool: { name: toolChoice.function.name } };
-  }
-  
-  return {
-    tools: bedrockTools,
-    ...(bedrockToolChoice && { toolChoice: bedrockToolChoice }),
-  };
+  return called.length > 0 ? { toolConfig: { tools: functions.map(toolDefinition) } } : {};
+}
+
+/** A tool definition for Bedrock, which requires a schema. OpenAI's may leave it out, for a function without parameters. */
+function toolDefinition({ name, description, parameters }: OpenAIFunctionDefinition): Tool {
+  return { toolSpec: { name, description, inputSchema: { json: parameters ?? { type: "object", properties: {} } } as ToolInputSchema } };
+}
+
+/** Converse's tool choice, or undefined for its default, which lets the model decide. */
+function converseToolChoice(choice: OpenAIToolChoice | undefined): ToolChoice | undefined {
+  if (choice === "required") return { any: {} };
+  if (typeof choice === "object" && choice.type === "function") return { tool: { name: choice.function.name } };
+  return undefined;
 }

@@ -11,7 +11,7 @@
  * both be missing.
  */
 import type { ConverseCommandInput } from "@aws-sdk/client-bedrock-runtime";
-import { detectReasoningProfile, parseClaudeModel } from "@/shared/reasoning";
+import { isClaude4OrLater, type ModelIdentity } from "@/shared/reasoning";
 import type { OpenAIChunkChoice, OpenAIResponseMessage, OpenAIStopDetails } from "./types";
 import { mapStopReason, type FinishReason } from "./utils";
 
@@ -22,9 +22,6 @@ export interface Refusal {
   /** The category the provider sent: null when the refusal fits none that has a name, undefined when it sent none. */
   category: string | null | undefined;
 }
-
-/** What tells whether a model is Claude: its ID, or its configured reasoning control when the ID hides the model. */
-export type ModelIdentity = { modelId: string; reasoningMode: string | null };
 
 const PROVIDER_REFUSAL = "The model provider's safety check stopped this response.";
 const GUARDRAIL_REFUSAL = "An Amazon Bedrock guardrail stopped this response.";
@@ -45,16 +42,8 @@ function refused(category: unknown, explanation: unknown, unexplained = PROVIDER
  */
 const STOP_DETAILS_PATHS = ["/stop_details", "/delta/stop_details"];
 
-/**
- * Whether the model can refuse and say why: Claude 4 and later. An ID that
- * hides the model, such as an application inference profile's ARN, counts when
- * the model is configured with one of Claude's reasoning controls.
- */
-function explainsRefusals(model: ModelIdentity): boolean {
-  const claude = parseClaudeModel(model.modelId);
-  if (claude) return claude.major === null || claude.major >= 4;
-  return detectReasoningProfile(model.modelId) === null && (model.reasoningMode?.startsWith("anthropic_") ?? false);
-}
+/** Whether the model can refuse and say why. */
+const explainsRefusals = isClaude4OrLater;
 
 /** Ask Bedrock to return the category and explanation of a refusal, which it otherwise leaves out. */
 export function withStopDetails(request: ConverseCommandInput, model: ModelIdentity): ConverseCommandInput {

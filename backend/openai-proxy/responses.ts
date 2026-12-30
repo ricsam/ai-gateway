@@ -2,8 +2,9 @@
  * Responses and logging shared by the Bedrock and Vertex AI paths of the
  * OpenAI-compatible endpoint.
  */
+import type { ModelIdentity } from "@/shared/reasoning";
 import { describeError } from "../upstream-errors";
-import { loggedCategory, type Refusal, type ModelIdentity } from "./transform/refusal";
+import { loggedCategory, type Refusal } from "./transform/refusal";
 import type { OpenAICreditUsage, OpenAIError, OpenAIErrorType } from "./transform/types";
 
 /**

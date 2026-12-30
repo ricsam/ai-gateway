@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { ImageInputError, type ResolvedImage } from "../images";
 import { transformRequest } from "./request";
+import type { OpenAIMessage, OpenAITool, OpenAIToolChoice } from "./types";
 
 const base = { model: "bedrock-model" } as const;
 // 1x1 transparent PNG.
@@ -145,5 +146,68 @@ describe("OpenAI to Bedrock request transformation", () => {
     });
     expect(result.system).toEqual([{ text: "Rule one" }, { text: "Rule two" }, { text: "Be brief" }]);
     expect(result.messages?.[1]).toEqual({ role: "assistant", content: [{ text: "Hello" }] });
+  });
+});
+
+describe("tools and tool choice", () => {
+  const tool = (name: string, parameters?: Record<string, unknown>): OpenAITool => ({ type: "function", function: { name, description: `Runs ${name}`, parameters } });
+  const CITY = { type: "object", properties: { city: { type: "string" } } };
+  const EMPTY = { type: "object", properties: {} };
+  const TOOLS = [tool("weather", CITY), tool("now")];
+  /** The definitions Bedrock gets for TOOLS, whatever the tool choice is. */
+  const DEFINED = [
+    { toolSpec: { name: "weather", description: "Runs weather", inputSchema: { json: CITY } } },
+    { toolSpec: { name: "now", description: "Runs now", inputSchema: { json: EMPTY } } },
+  ];
+  const calling = (...names: string[]): OpenAIMessage[] => [
+    { role: "assistant", content: null, tool_calls: names.map((name) => ({ id: `call-${name}`, type: "function", function: { name, arguments: "{}" } })) },
+    ...names.map((name): OpenAIMessage => ({ role: "tool", tool_call_id: `call-${name}`, content: "ok" })),
+  ];
+  const QUESTION: OpenAIMessage = { role: "user", content: "Weather?" };
+  const WITH_CALLS = [QUESTION, ...calling("weather"), ...calling("now", "weather"), QUESTION];
+  const NONE = { tool_choice: { type: "none" } };
+  /** What the request says about tools. */
+  function sent(messages: OpenAIMessage[], options: { tools?: OpenAITool[]; choice?: OpenAIToolChoice; claude: boolean }) {
+    const { toolConfig, additionalModelRequestFields } = transformRequest({ ...base, messages, tools: options.tools, tool_choice: options.choice }, { claudeToolChoice: options.claude });
+    return { toolConfig, additionalModelRequestFields } as unknown;
+  }
+
+  for (const claude of [true, false]) {
+    test(`a choice that allows tool calls goes in Converse's own field (claude=${claude})`, () => {
+      const choices: Array<[OpenAIToolChoice | undefined, object]> = [
+        [undefined, {}],
+        ["auto", {}],
+        ["required", { toolChoice: { any: {} } }],
+        [{ type: "function", function: { name: "now" } }, { toolChoice: { tool: { name: "now" } } }],
+      ];
+      for (const messages of [[QUESTION], WITH_CALLS]) for (const [choice, toolChoice] of choices) {
+        expect(sent(messages, { tools: TOOLS, choice, claude })).toEqual({ toolConfig: { tools: DEFINED, ...toolChoice } });
+      }
+    });
+
+    test(`a conversation without tools and tool calls says nothing about them (claude=${claude})`, () => {
+      for (const tools of [undefined, []]) for (const choice of [undefined, "auto", "none"] as const) {
+        expect(sent([QUESTION], { tools, choice, claude })).toEqual({});
+      }
+    });
+  }
+
+  test("none keeps the tools and tells Claude not to call them, with or without earlier calls", () => {
+    for (const messages of [[QUESTION], WITH_CALLS]) {
+      expect(sent(messages, { tools: TOOLS, choice: "none", claude: true })).toEqual({ toolConfig: { tools: DEFINED }, additionalModelRequestFields: NONE });
+    }
+  });
+
+  test("none gives other models the tools only where Bedrock requires them", () => {
+    expect(sent([QUESTION], { tools: TOOLS, choice: "none", claude: false })).toEqual({});
+    expect(sent(WITH_CALLS, { tools: TOOLS, choice: "none", claude: false })).toEqual({ toolConfig: { tools: DEFINED } });
+  });
+
+  test("a conversation with tool calls but no tools defines the called ones by name, once each, and must not call them", () => {
+    const called = ["weather", "now"].map((name) => ({ toolSpec: { name, inputSchema: { json: EMPTY } } }));
+    for (const tools of [undefined, []]) for (const choice of [undefined, "auto", "none"] as const) {
+      expect(sent(WITH_CALLS, { tools, choice, claude: true })).toEqual({ toolConfig: { tools: called }, additionalModelRequestFields: NONE });
+      expect(sent(WITH_CALLS, { tools, choice, claude: false })).toEqual({ toolConfig: { tools: called } });
+    }
   });
 });

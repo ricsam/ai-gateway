@@ -25,7 +25,7 @@ import {
 } from "../proxy-auth";
 import { deductCredits, calculateCostBreakdown, checkCreditAdmission, NO_COST } from "../credit-service";
 import { getRemoteImageUrlsEnabled } from "../config-service";
-import { isReasoningEffort, resolveReasoningProfile } from "@/shared/reasoning";
+import { isClaude4OrLater, isReasoningEffort, resolveReasoningProfile } from "@/shared/reasoning";
 import { transformRequest } from "./transform/request";
 import { transformResponse } from "./transform/response";
 import { bedrockRefusal, finishChoices, isOutput, unbilledRefusal, withNote, withStopDetails, type Refusal } from "./transform/refusal";
@@ -298,7 +298,7 @@ async function answerChatCompletion(request: Request, authMode: "api_key" | "ses
       ...body,
       model: model.modelId,
       max_tokens: body.max_tokens ?? model.maxOutputTokens,
-    }, { remoteImages });
+    }, { remoteImages, claudeToolChoice: isClaude4OrLater(model) });
   } catch (error) {
     if (error instanceof ImageInputError) {
       return errorResponse(error.message, "invalid_request_error", 400, error.code, error.param ?? null);

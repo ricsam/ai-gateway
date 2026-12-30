@@ -37,7 +37,7 @@ AI Gateway translates OpenAI function tools to the Bedrock Converse tool format.
 
 - `auto` or omitted: the model decides whether to call a tool.
 - `required`: the model must call a tool.
-- `none`: tools are not sent to Bedrock.
+- `none`: the model answers [without calling a tool](#answers-without-a-tool-call).
 - `{"type":"function","function":{"name":"get_weather"}}`: require one named function.
 
 ## Handle a tool call
@@ -107,6 +107,18 @@ Execute the function in your application, then send the assistant message and a 
 <Tip>
   Preserve the tool call ID exactly. Bedrock uses it to connect a `toolResult` to the original `toolUse`, and the gateway uses it to send Claude's earlier reasoning back with the assistant message. See [Reasoning across turns](/docs/chat-completions#reasoning-across-turns).
 </Tip>
+
+## Answers without a tool call
+
+To get an answer in text, for example a summary of a conversation that has tool calls, set `tool_choice` to `none` and keep sending the conversation's `tools`. The request then starts like the conversation's other requests, so Claude can read the prompt cache that they wrote and gets [its earlier reasoning](/docs/chat-completions#reasoning-across-turns) back. The tool definitions count as input tokens.
+
+You can also leave `tools` out: `none` is then the default, as in OpenAI's API. Bedrock refuses a conversation with tool calls that comes without definitions, so the gateway defines the called tools by their names. The request then starts differently, so it reads no earlier prompt cache, and Claude's earlier reasoning is left out.
+
+What `none` does depends on the model:
+
+- **Claude 4 and later** can't call a tool. If the last message demands a call, the answer can be empty, so ask for text. A model ID that hides the model, such as an application inference profile's ARN, counts as Claude only if the model's [reasoning control](/docs/administration/models-and-aws#reasoning-effort) is one of Claude's.
+- **Other Bedrock models** may still call a tool in a conversation that already has tool calls: Bedrock then requires the definitions, and its Converse API has no setting that forbids calls. Check `finish_reason`, which is `tool_calls` if the model called one. In a conversation without tool calls, the gateway leaves the tools out.
+- **Gemini on Vertex AI** gets `none` as you sent it.
 
 ## Streaming tools
 
